@@ -41,9 +41,6 @@
 // minimum time between two speed commands while turning the poti (stop and
 // direction changes are always sent immediately)
 #define SPEED_CMD_MIN_INTERVAL_MS 100UL
-// The hub stops the motor if it gets no speed command for a while: the current
-// (unchanged) speed is resent at this interval while the motor is running
-#define SPEED_RESEND_INTERVAL_MS  1000UL
 
 // When the shared controls switch to the other train, that train keeps its old
 // speed until the motor poti is moved by more than this (ADC counts, 0..4095)
@@ -138,8 +135,7 @@ typedef struct
   volatile bool bMeasuredSpeedValid;
   volatile unsigned long u32MeasuredMs;  // time of the last speedometer report
   unsigned long u32StartMs;              // time the motor was started from standstill
-  unsigned long u32LastSpeedCmdMs;     // last speed CHANGE (settle time, rate limit)
-  unsigned long u32LastSpeedTxMs;      // last speed command sent (incl. keep-alive)
+  unsigned long u32LastSpeedCmdMs;     // last speed change (settle time, rate limit)
   unsigned long u32LastMovingMs;       // last time the speedometer showed movement
   // hub ports, resolved by device type after connecting (newer hub revisions
   // may use other port numbers than the classic Hub No. 5)
@@ -285,20 +281,6 @@ static void Set_MotorSpeed(int t, int speed)
   if (s_tTrains[t].u16StateDrivePot == 0 && speed != 0) s_tTrains[t].u32StartMs = millis();
   s_tTrains[t].u16StateDrivePot = speed;
   s_tTrains[t].u32LastSpeedCmdMs = millis();
-  s_tTrains[t].u32LastSpeedTxMs = s_tTrains[t].u32LastSpeedCmdMs;
-}
-
-// Keep-alive: resend the unchanged speed so the hub does not stop the motor.
-// Does not touch the speed change time, so the speed supervision keeps working.
-static void Resend_MotorSpeed(int t)
-{
-  TRAIN_DEFINE &tr = s_tTrains[t];
-  if (tr.u16StateDrivePot == 0) return;
-  unsigned long now = millis();
-  if ((now - tr.u32LastSpeedTxMs) < SPEED_RESEND_INTERVAL_MS) return;
-  byte cmd[6] = {0x81, tr.u8MotorPort, 0x11, 0x51, 0x00, Motor_Power(tr.u16StateDrivePot)};
-  Hub_Send(t, cmd, sizeof(cmd));
-  tr.u32LastSpeedTxMs = now;
 }
 
 // Hub No. 16: write mode 1 of the multi port (sub command + value)
@@ -627,7 +609,7 @@ static void Print_HubInfo(int t)
 // Diagnostics
 // ---------------------------------------------------------------------------
 
-// Wait ms while keeping the motor command alive. Returns false if aborted
+// Wait ms. Returns false if aborted
 // (any serial input) or the hub disconnected.
 static bool Run_Wait(int t, unsigned long ms)
 {
@@ -635,7 +617,6 @@ static bool Run_Wait(int t, unsigned long ms)
   while ((millis() - start) < ms)
   {
     if (Serial.available() || !s_tTrains[t].sHub.isConnected()) return false;
-    Resend_MotorSpeed(t);
     delay(RUN_WAIT_STEP_MS);
   }
   return true;
@@ -1066,10 +1047,6 @@ void loop()
             Serial.println(speed);
             Set_MotorSpeed(t, speed);
           }
-          else
-          {
-            Resend_MotorSpeed(t);
-          }
 
           Check_SpeedSupervision(t, t);
           Play_PendingSound(t);
@@ -1183,10 +1160,6 @@ void loop()
             Serial.print((t == leader) ? " (leader)" : " (follower)");
             Serial.print(" Set Speed: "); Serial.println(speed);
             Set_MotorSpeed(t, speed);
-          }
-          else
-          {
-            Resend_MotorSpeed(t);
           }
 
           // both trains supervised like in normal mode; a stop of either one

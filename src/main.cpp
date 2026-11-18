@@ -6,15 +6,16 @@
 // Configuration
 // ---------------------------------------------------------------------------
 
-// Speed supervision: stop the motor if the speedometer value deviates from the
-// expected value (SPEEDO_TABLE) for longer than SPEED_DEVIATION_TIME_MS.
+// Movement supervision (collision / stall detection): stop the motor if the
+// speedometer shows no movement for SPEED_NO_MOVEMENT_TIME_MS, counted from the
+// last speed change or the last time the train was seen moving.
 #define SPEED_SUPERVISION_ENABLED 1
-#define SPEED_TOLERANCE_PERCENT   60      // allowed deviation in % of the expected speedometer value (wide: weak batteries make the train slower)
 // below this set speed (abs) the supervision is off: the train starts moving
-// only at about 40 %, and at 40 % the measured speed varies a lot
-#define SPEED_SUPERVISION_MIN_SPEED 50
-#define SPEED_SETTLE_TIME_MS      2000UL  // ignore deviation after a speed change (acceleration)
-#define SPEED_DEVIATION_TIME_MS   1000UL  // deviation must persist this long
+// only at about 40 %
+#define SPEED_SUPERVISION_MIN_SPEED 40
+#define SPEED_NO_MOVEMENT_TIME_MS 2000UL
+// raw speedometer value (abs) from which the train counts as moving
+#define SPEED_MOVING_MIN_RAW      10
 
 // Legoino scans 10 s for a hub; give up connecting after this time
 #define CONNECT_TIMEOUT_MS        15000UL
@@ -22,20 +23,10 @@
 // Minimum change of the speed value (in %) before a new command is sent (ADC noise)
 #define SPEED_HYSTERESIS          3
 
-// Speedometer curve: expected raw speedometer value (abs) at the motor speeds
-// SPEEDO_TABLE_SET (abs, %), linear in between. Not proportional: the train
-// starts at ~40 % and the speed rises only slowly above 60 %.
-// Used by the speed supervision and (inverted) by sync mode.
-//   Calibrated 2026-11-18, Hub No. 5 train, 2 runs on a straight track.
-//   Recalibrate: train on the track, select it, type "cal" in the serial
-//   monitor (115200 baud) and copy the suggested SPEEDO_TABLE_RAW line here.
-#define SPEEDO_TABLE_SET  {0, 40, 60, 80, 100}
-#define SPEEDO_TABLE_RAW  {0, 70, 120, 138, 152}
-
-// Sync mode: the backward running train (follower) gets the speedometer value of
-// the forward running train (leader) as motor speed, so it does not push.
-//   SYNC_FOLLOWER_PERCENT: follower runs slightly slower, so it is pulled, never pushes.
-#define SYNC_FOLLOWER_PERCENT       90
+// Sync mode: the forward running train (leader) drives with the motor poti
+// speed, the backward running train (follower) with a percentage of it, set
+// by the color poti (0..100 %, full = same speed as the leader). Set it a bit
+// below the leader so the follower is pulled and never pushes.
 #define SYNC_DEBUG_PRINT_MS         500UL  // interval of the leader/follower log output
 
 #define COLOR_IDX_INVALID         0xFFu
@@ -70,15 +61,8 @@
 // same sound twice in a row, and at most one pending play (no queue)
 #define COLOR_SOUND_MIN_INTERVAL_MS 5000UL
 
-// Speedometer calibration (serial command "cal"): each run drives the motor at
-// one speed, waits CALIB_SETTLE_MS for the train to accelerate, averages the
-// speedometer over CALIB_MEASURE_MS and stops for CALIB_STOP_MS. Every speed is
-// driven forward and back, so the train needs only one run length of straight
-// track (2 s at full speed, fits on 4 m).
-#define CALIB_SETTLE_MS           1000UL
-#define CALIB_MEASURE_MS          1000UL
-#define CALIB_STOP_MS             800UL
-#define CALIB_SAMPLE_MS           20UL
+// Diagnostics (serial command "run"): speedometer sampling interval
+#define RUN_WAIT_STEP_MS          20UL
 
 // Per-train pin definitions
 struct TRAIN_PINS {
@@ -156,8 +140,7 @@ typedef struct
   unsigned long u32StartMs;              // time the motor was started from standstill
   unsigned long u32LastSpeedCmdMs;     // last speed CHANGE (settle time, rate limit)
   unsigned long u32LastSpeedTxMs;      // last speed command sent (incl. keep-alive)
-  unsigned long u32DeviationSinceMs;
-  bool bDeviationActive;
+  unsigned long u32LastMovingMs;       // last time the speedometer showed movement
   // hub ports, resolved by device type after connecting (newer hub revisions
   // may use other port numbers than the classic Hub No. 5)
   byte u8MotorPort;
@@ -243,7 +226,6 @@ static void Reset_TrainControls(int t)
   s_tTrains[t].u16StateDrivePot = 0;
   s_tTrains[t].u8StateColorIdx = COLOR_IDX_INVALID;
   s_tTrains[t].bMeasuredSpeedValid = false;
-  s_tTrains[t].bDeviationActive = false;
   s_tTrains[t].i16PendingSound = -1;
   s_tTrains[t].i16LastTileSound = -1;
 }
@@ -304,7 +286,6 @@ static void Set_MotorSpeed(int t, int speed)
   s_tTrains[t].u16StateDrivePot = speed;
   s_tTrains[t].u32LastSpeedCmdMs = millis();
   s_tTrains[t].u32LastSpeedTxMs = s_tTrains[t].u32LastSpeedCmdMs;
-  s_tTrains[t].bDeviationActive = false;
 }
 
 // Keep-alive: resend the unchanged speed so the hub does not stop the motor.
@@ -530,83 +511,30 @@ static void Play_PendingSound(int t)
   Hub_PlaySound(t, (DuploTrainBaseSound)snd);
 }
 
-static const int16_t kSpeedoSet[] = SPEEDO_TABLE_SET;
-static const int16_t kSpeedoRaw[] = SPEEDO_TABLE_RAW;
-static const int kSpeedoPoints = sizeof(kSpeedoSet) / sizeof(kSpeedoSet[0]);
-
-// Expected raw speedometer value for a motor speed (-100..100)
-static int Speedo_Expected(int speed)
-{
-  int a = abs(speed);
-  int r = kSpeedoRaw[kSpeedoPoints - 1];
-  for (int i = 1; i < kSpeedoPoints; ++i)
-  {
-    if (a <= kSpeedoSet[i])
-    {
-      r = kSpeedoRaw[i - 1] + (a - kSpeedoSet[i - 1]) * (kSpeedoRaw[i] - kSpeedoRaw[i - 1])
-                              / (kSpeedoSet[i] - kSpeedoSet[i - 1]);
-      break;
-    }
-  }
-  return speed < 0 ? -r : r;
-}
-
-// Motor speed (-100..100) that gives the raw speedometer value (inverse table)
-static int Speedo_ToMotor(int raw)
-{
-  int a = abs(raw);
-  int s = 100;
-  for (int i = 1; i < kSpeedoPoints; ++i)
-  {
-    if (a <= kSpeedoRaw[i])
-    {
-      s = kSpeedoSet[i - 1] + (a - kSpeedoRaw[i - 1]) * (kSpeedoSet[i] - kSpeedoSet[i - 1])
-                              / (kSpeedoRaw[i] - kSpeedoRaw[i - 1]);
-      break;
-    }
-  }
-  return raw < 0 ? -s : s;
-}
-
-// Speed (0..maxSpeed) for the follower in sync mode, derived from the
-// speedometer of the leader. Returns 0 while no valid measurement is available.
-static int Get_FollowerSpeed(int leader, int maxSpeed)
+// Speed (0..leaderSpeed) of the follower in sync mode: the leader's set speed
+// scaled by the color poti of train 0 (full poti = 100 %).
+static int Get_FollowerSpeed(int leaderSpeed)
 {
   static unsigned long s_u32LastPrintMs = 0;
 
-  if (!s_tTrains[leader].bMeasuredSpeedValid)
-  {
-    return 0;
-  }
-  // after a stop the speedometer keeps (and even climbs back to) the old speed:
-  // after the leader started from standstill, wait for a fresh report
-  if ((long)(s_tTrains[leader].u32MeasuredMs - s_tTrains[leader].u32StartMs) < 0)
-  {
-    return 0;
-  }
-  int measured = s_tTrains[leader].i16MeasuredSpeed;
-  // only follow a leader that really moves in its forward direction
-  // (e.g. right after a direction change it is still rolling backwards)
-  if (measured < 0) measured = 0;
-
-  // motor speed that makes the follower run SYNC_FOLLOWER_PERCENT of the leader's speed
-  int speed = Speedo_ToMotor(measured * SYNC_FOLLOWER_PERCENT / 100);
+  int percent = (s_tTrains[0].u16CurrentColorPot * 100 + 2047) / 4095;
+  int speed = leaderSpeed * percent / 100;
   if (speed < 5) speed = 0;                 // same dead zone as the poti
-  if (speed > maxSpeed) speed = maxSpeed;   // never faster than the leader's set speed
 
   unsigned long now = millis();
   if ((now - s_u32LastPrintMs) >= SYNC_DEBUG_PRINT_MS)
   {
     s_u32LastPrintMs = now;
-    Serial.print("SYNC leader "); Serial.print(leader);
-    Serial.print(" set "); Serial.print(s_tTrains[leader].u16StateDrivePot);
-    Serial.print(" speedometer "); Serial.print(s_tTrains[leader].i16MeasuredSpeed);
-    Serial.print(" -> follower "); Serial.println(speed);
+    Serial.print("SYNC leader speed "); Serial.print(leaderSpeed);
+    Serial.print(" x color poti "); Serial.print(percent);
+    Serial.print(" % -> follower "); Serial.println(speed);
   }
   return speed;
 }
 
-// Stop the motor if the measured speed deviates too long from the set speed.
+// Stop the motor if the train does not move for SPEED_NO_MOVEMENT_TIME_MS
+// (collision, stalled motor). Only checks that there is any movement, not how
+// fast, since the speed depends strongly on battery and load.
 // ctrlTrain is the train whose direction buttons control train t
 // (t itself, or train 0 in sync mode).
 static void Check_SpeedSupervision(int t, int ctrlTrain)
@@ -616,38 +544,30 @@ static void Check_SpeedSupervision(int t, int ctrlTrain)
   int setSpeed = tr.u16StateDrivePot;
   unsigned long now = millis();
 
-  if (abs(setSpeed) < SPEED_SUPERVISION_MIN_SPEED || !tr.bMeasuredSpeedValid
-      || (now - tr.u32LastSpeedCmdMs) < SPEED_SETTLE_TIME_MS)
+  if (abs(setSpeed) < SPEED_SUPERVISION_MIN_SPEED)
   {
-    tr.bDeviationActive = false;
     return;
   }
 
-  int measured = tr.i16MeasuredSpeed;
-  int expected = Speedo_Expected(setSpeed);
-  int diff = abs(measured - expected);
-  int allowed = (abs(expected) * SPEED_TOLERANCE_PERCENT) / 100;
-  if (diff <= allowed)
+  // moving: a speedometer report since the start from standstill (the old
+  // value is stale after a stop) showing a speed above the noise level
+  if (tr.bMeasuredSpeedValid
+      && (long)(tr.u32MeasuredMs - tr.u32StartMs) >= 0
+      && abs(tr.i16MeasuredSpeed) >= SPEED_MOVING_MIN_RAW)
   {
-    tr.bDeviationActive = false;
+    tr.u32LastMovingMs = now;
     return;
   }
 
-  if (!tr.bDeviationActive)
-  {
-    tr.bDeviationActive = true;
-    tr.u32DeviationSinceMs = now;
-    return;
-  }
-
-  if ((now - tr.u32DeviationSinceMs) >= SPEED_DEVIATION_TIME_MS)
+  // grace time counts from the last speed change or the last movement
+  unsigned long since = tr.u32LastSpeedCmdMs;
+  if ((long)(tr.u32LastMovingMs - since) > 0) since = tr.u32LastMovingMs;
+  if ((now - since) >= SPEED_NO_MOVEMENT_TIME_MS)
   {
     Serial.print("Train "); Serial.print(t);
-    Serial.print(" Stop Motor - speed deviate: set "); Serial.print(setSpeed);
-    Serial.print(" speedometer "); Serial.print(measured);
-    Serial.print(" expected "); Serial.print(expected);
-    Serial.print(" (diff "); Serial.print(diff);
-    Serial.print(" > allowed "); Serial.print(allowed); Serial.println(")");
+    Serial.print(" Stop Motor - no movement for "); Serial.print(now - since);
+    Serial.print(" ms: set "); Serial.print(setSpeed);
+    Serial.print(" speedometer "); Serial.println(tr.i16MeasuredSpeed);
     Set_MotorSpeed(t, 0);
     // clear the direction so the user has to press the drive button again
     s_tTrains[ctrlTrain].u8StateDriveFwdPin = 0u;
@@ -704,154 +624,21 @@ static void Print_HubInfo(int t)
 }
 
 // ---------------------------------------------------------------------------
-// Speedometer calibration
+// Diagnostics
 // ---------------------------------------------------------------------------
 
-// Wait ms while keeping the motor command alive. If sum/n/mn/mx are given,
-// the speedometer is sampled. Returns false if aborted (any serial input) or
-// the hub disconnected.
-static bool Calib_Wait(int t, unsigned long ms, long *sum, int *n, int *mn, int *mx)
+// Wait ms while keeping the motor command alive. Returns false if aborted
+// (any serial input) or the hub disconnected.
+static bool Run_Wait(int t, unsigned long ms)
 {
   unsigned long start = millis();
   while ((millis() - start) < ms)
   {
     if (Serial.available() || !s_tTrains[t].sHub.isConnected()) return false;
     Resend_MotorSpeed(t);
-    if (sum != nullptr && s_tTrains[t].bMeasuredSpeedValid)
-    {
-      int v = s_tTrains[t].i16MeasuredSpeed;
-      *sum += v;
-      (*n)++;
-      if (v < *mn) *mn = v;
-      if (v > *mx) *mx = v;
-    }
-    delay(CALIB_SAMPLE_MS);
+    delay(RUN_WAIT_STEP_MS);
   }
   return true;
-}
-
-// Drive train t through a list of speeds, print the measured speedometer
-// values, compare them with SPEEDO_TABLE and suggest new table values.
-// Speeds: 20 and 30 (to find where the train starts) plus the table points.
-// Shuttle pattern for a short straight track: every speed is driven forward
-// and then backward for the same time, so the train returns to its start.
-// The longest run is one segment at full speed (CALIB_SETTLE_MS + CALIB_MEASURE_MS).
-// Blocking: the normal control is paused while it runs.
-static void Run_SpeedoCalibration(int t)
-{
-  int speeds[2 + kSpeedoPoints];
-  int nSpeeds = 0;
-  speeds[nSpeeds++] = 20;
-  speeds[nSpeeds++] = 30;
-  for (int i = 1; i < kSpeedoPoints; ++i)
-    if (kSpeedoSet[i] > 30) speeds[nSpeeds++] = kSpeedoSet[i];
-  const int nRuns = nSpeeds * 2;   // forward + backward per speed
-  int setSpeed[nRuns];
-  float mean[nRuns];
-  bool moving[nRuns];
-
-  Serial.println();
-  Serial.print("=== Speedometer calibration, train "); Serial.print(t);
-  Serial.print(" (enable button "); Serial.print(t + 1); Serial.println(") ===");
-  Serial.println("Place the train at one END of the straight, facing along the track.");
-  Serial.println("It drives forward and back at each speed and returns to the start");
-  Serial.println("(max. distance from start: one run of 2 s at full speed). ~35 s total.");
-  Serial.println("Send any character to abort.");
-  Serial.println(" set   raw mean   raw min   raw max   samples   expected   deviation");
-  while (Serial.available()) Serial.read();
-
-  bool aborted = false;
-  for (int i = 0; i < nRuns && !aborted; ++i)
-  {
-    int sp = speeds[i / 2] * ((i % 2 == 0) ? 1 : -1);
-    setSpeed[i] = sp;
-    moving[i] = false;
-    mean[i] = 0;
-
-    Set_MotorSpeed(t, sp);
-    if (!Calib_Wait(t, CALIB_SETTLE_MS, nullptr, nullptr, nullptr, nullptr)) { aborted = true; break; }
-    long sum = 0; int n = 0, mn = 32767, mx = -32768;
-    if (!Calib_Wait(t, CALIB_MEASURE_MS, &sum, &n, &mn, &mx)) { aborted = true; break; }
-    // stop before the direction change, so both runs start from standstill
-    Set_MotorSpeed(t, 0);
-    if (!Calib_Wait(t, CALIB_STOP_MS, nullptr, nullptr, nullptr, nullptr)) { aborted = true; break; }
-
-    char line[100];
-    if (n > 0) mean[i] = (float)sum / n;
-    if (n == 0 || fabsf(mean[i]) < 0.5f)
-    {
-      snprintf(line, sizeof(line), "%4d   not moving", sp);
-    }
-    else
-    {
-      moving[i] = true;
-      int exp = Speedo_Expected(sp);
-      float dev = (fabsf(mean[i]) - abs(exp)) / abs(exp) * 100.0f;
-      snprintf(line, sizeof(line), "%4d   %8.1f   %7d   %7d   %7d   %8d   %+8.1f %%%s",
-               sp, mean[i], mn, mx, n, exp, dev,
-               abs(sp) < SPEED_SUPERVISION_MIN_SPEED ? "  (not supervised)" : "");
-    }
-    Serial.println(line);
-  }
-
-  Set_MotorSpeed(t, 0);
-  s_tTrains[t].u8StateDriveFwdPin = 0u;
-  s_tTrains[t].u8StateDriveBackwdPin = 0u;
-  while (Serial.available()) Serial.read();
-
-  if (aborted)
-  {
-    Serial.println("Calibration aborted, motor stopped.");
-    return;
-  }
-
-  int minMoving = 0;
-  bool signOk = true;
-  float worst = 0;
-  for (int i = 0; i < nRuns; ++i)
-  {
-    if (!moving[i]) continue;
-    if (minMoving == 0 || abs(setSpeed[i]) < minMoving) minMoving = abs(setSpeed[i]);
-    if ((setSpeed[i] > 0) != (mean[i] > 0)) signOk = false;
-    if (abs(setSpeed[i]) < SPEED_SUPERVISION_MIN_SPEED) continue;
-    int exp = abs(Speedo_Expected(setSpeed[i]));
-    float dev = fabsf(fabsf(mean[i]) - exp) / exp * 100.0f;
-    if (dev > worst) worst = dev;
-  }
-  if (minMoving == 0)
-  {
-    Serial.println("No movement measured - check that the speedometer is reported (see port list).");
-    return;
-  }
-
-  Serial.println("--- Result ---");
-  // new table values: average of forward and backward at each table point
-  Serial.print("Measured curve: #define SPEEDO_TABLE_RAW  {0");
-  for (int p = 1; p < kSpeedoPoints; ++p)
-  {
-    float sum = 0; int n = 0;
-    for (int i = 0; i < nRuns; ++i)
-      if (moving[i] && abs(setSpeed[i]) == kSpeedoSet[p]) { sum += fabsf(mean[i]); n++; }
-    Serial.print(", ");
-    if (n > 0) Serial.print((int)lroundf(sum / n)); else Serial.print("?");
-  }
-  Serial.println("}");
-  Serial.print("Largest deviation from the current table at supervised speeds (>= ");
-  Serial.print(SPEED_SUPERVISION_MIN_SPEED); Serial.print("): ");
-  Serial.print(worst, 1); Serial.print(" %  (tolerance ");
-  Serial.print(SPEED_TOLERANCE_PERCENT); Serial.println(" %)");
-  if (worst > SPEED_TOLERANCE_PERCENT * 0.6f)
-    Serial.println("  -> close to or above the tolerance: update the table or raise the tolerance");
-  Serial.print("Lowest tested speed where the train moved: "); Serial.println(minMoving);
-  if (minMoving + 10 > SPEED_SUPERVISION_MIN_SPEED)
-  {
-    Serial.print("  -> SPEED_SUPERVISION_MIN_SPEED should be at least "); Serial.println(minMoving + 10);
-  }
-  if (signOk)
-    Serial.println("Speedometer sign: OK (negative when driving backward)");
-  else
-    Serial.println("Speedometer sign: NOT matching the direction -> report this, supervision/sync need a fix");
-  Serial.println("=== Calibration done ===");
 }
 
 // Diagnostics: drive train t at one speed for ms and print every sensor value
@@ -863,7 +650,7 @@ static void Run_SpeedTest(int t, int speed, unsigned long ms)
   g_bTraceSensors = true;
   Serial.print(millis()); Serial.print(" ms  cmd speed "); Serial.println(speed);
   Set_MotorSpeed(t, speed);
-  bool ok = Calib_Wait(t, ms, nullptr, nullptr, nullptr, nullptr);
+  bool ok = Run_Wait(t, ms);
   Serial.print(millis()); Serial.println(" ms  cmd speed 0");
   Set_MotorSpeed(t, 0);
   delay(500);
@@ -875,8 +662,7 @@ static void Run_SpeedTest(int t, int speed, unsigned long ms)
 }
 
 // Serial commands (115200 baud, send with newline):
-//   cal   - speedometer calibration of the selected train
-//   cal1 / cal2 - calibration of the train of enable button 1 / 2 (log: Train 0 / 1)
+//   run<1|2> <speed> <s> - drive the train of enable button 1 / 2 and trace all sensors
 static void Handle_SerialCommands()
 {
   static char buf[32];
@@ -911,29 +697,9 @@ static void Handle_SerialCommands()
         Run_SpeedTest(btn - 1, speed, sec * 1000UL);
       }
     }
-    else if (strncmp(buf, "cal", 3) == 0)
-    {
-      int t = g_iActiveTrain;
-      if (buf[3] == '1') t = 0;
-      else if (buf[3] == '2') t = 1;
-      if (t < 0)
-      {
-        Serial.println("cal: no train selected (press an enable button or use cal1 / cal2)");
-      }
-      else if (s_tTrains[t].eState != TRAIN_STATE_CONNECTED)
-      {
-        Serial.print("cal: train "); Serial.print(t);
-        Serial.print(" (enable button "); Serial.print(t + 1);
-        Serial.println(") is not connected (or in sync mode)");
-      }
-      else
-      {
-        Run_SpeedoCalibration(t);
-      }
-    }
     else
     {
-      Serial.print("unknown command '"); Serial.print(buf); Serial.println("' (commands: cal, cal1, cal2, run<1|2> <speed> <s>)");
+      Serial.print("unknown command '"); Serial.print(buf); Serial.println("' (commands: run<1|2> <speed> <s>)");
     }
   }
 }
@@ -1394,8 +1160,8 @@ void loop()
 
           // Trains are coupled back to back: train 1 drives inverted.
           // The forward running train (positive speed) leads with the poti speed,
-          // the backward running train follows the leader's measured speed so it
-          // never pushes the leader off the rails.
+          // the backward running train follows with the color poti percentage of
+          // the leader's speed so it never pushes the leader off the rails.
           int potSpeed = (t == 0) ? speed0 : -speed0;
           int leader = -1;
           if (speed0 > 0) leader = 0;
@@ -1408,7 +1174,7 @@ void loop()
           }
           else
           {
-            speed = -Get_FollowerSpeed(leader, abs(potSpeed));
+            speed = -Get_FollowerSpeed(abs(speed0));
           }
 
           if (Speed_Changed(t, speed))
@@ -1423,11 +1189,9 @@ void loop()
             Resend_MotorSpeed(t);
           }
 
-          // the follower speed is derived from the speedometer -> supervise the leader only
-          if (t == leader)
-          {
-            Check_SpeedSupervision(t, 0);
-          }
+          // both trains supervised like in normal mode; a stop of either one
+          // clears train 0's direction, which stops the other one as well
+          Check_SpeedSupervision(t, 0);
           Play_PendingSound(t);
         }
         else

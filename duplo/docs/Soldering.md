@@ -14,13 +14,13 @@ firmware in `src/main.cpp` expects. If you change a pin, change
 | SPEED knob      | potentiometer (wiper)   | **4**      | ends: 3V3 and GND      | ADC2                                   |
 | LIGHT knob      | potentiometer (wiper)   | **2**      | ends: 3V3 and GND      | ADC2, strapping pin (see below)        |
 | SOUND knob      | potentiometer (wiper)   | **15**     | ends: 3V3 and GND      | ADC2, strapping pin                    |
-| ENABLE 1        | push button             | **23**     | 3V3                    | internal pull-down                     |
-| ENABLE 2        | push button             | **22**     | 3V3                    | internal pull-down                     |
-| FORWARD         | push button             | **17**     | 3V3                    | internal pull-down                     |
-| BACKWARD        | push button             | **16**     | 3V3                    | internal pull-down                     |
+| ENABLE 1 (prev) | push button             | **23**     | 3V3                    | internal pull-down                     |
+| ENABLE 2 (next) | push button             | **22**     | 3V3                    | internal pull-down                     |
+| DRIVE (FORWARD) | push button             | **17**     | 3V3                    | internal pull-down                     |
+| SET COLOUR (BACKWARD) | push button       | **16**     | 3V3                    | internal pull-down                     |
 | HORN            | push button             | **21**     | 3V3                    | internal pull-down                     |
-| LED train 1     | LED (+ resistor)        | **19**     | GND                    | active HIGH                            |
-| LED train 2     | LED (+ resistor)        | **18**     | GND                    | active HIGH                            |
+| LED 1 (select)  | LED (+ resistor)        | **19**     | GND                    | active HIGH                            |
+| LED 2 (select)  | LED (+ resistor)        | **18**     | GND                    | active HIGH                            |
 | Main LED        | LED (+ resistor)        | **5**      | GND                    | active HIGH, strapping pin             |
 
 ## Potentiometers
@@ -50,8 +50,8 @@ resistors are needed.
   3V3 ──── button ──── GPIO 23 / 22 / 17 / 16 / 21
 ```
 
-All buttons are momentary push buttons. FORWARD/BACKWARD behave like toggles,
-but that is done in software.
+All buttons are momentary push buttons. Short/long press of DRIVE is
+detected in software.
 
 ## LEDs
 

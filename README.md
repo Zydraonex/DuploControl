@@ -1,18 +1,36 @@
 # DuploControl
 
 A handheld control box for LEGO® DUPLO® Bluetooth trains, built around an
-ESP32 (NodeMCU ESP-32S). It controls two trains, alone or coupled back to back,
-with knobs for speed, light colour and sound.
+ESP32 (NodeMCU ESP-32S). It controls up to four trains, two of them also
+coupled back to back, with knobs for speed, light colour and sound.
 
 ![Control box](duplo/docs/ControlBox.jpeg)
 
 ## Features
 
-- Two trains, selected with ENABLE 1 / ENABLE 2
-- Speed knob, FORWARD / BACKWARD buttons, light colour and sound knobs, horn
+- Up to four trains: ENABLE 1 / ENABLE 2 step backward / forward through
+  train 1, 2, 3, 4 and SYNC (trains 1 + 2 coupled; only offered when both are
+  connected)
+- The two LEDs show the selection: train 1 = LED 1, train 2 = LED 2,
+  train 3 = both, train 4 = alternating, SYNC = both blinking together.
+  Steady = connected, fast flicker = connecting, short flash = empty slot
+- DRIVE on an empty slot connects the next hub found to it; holding HORN
+  for 3 s shuts down the hub of the selected train
+- When a train is selected its light blinks 3 times in its current colour
+- DRIVE button (formerly FORWARD): on a stopped train short press = drive
+  forward, hold 2 s = drive backward; on a moving train a press stops it.
+  Turning the speed knob below 20 % for 2 s stops the train as well
+- SET COLOUR button (formerly BACKWARD): applies the LIGHT knob colour to the
+  selected train (the knob alone no longer changes the colour)
+- After switching trains the speed knob is locked: the train keeps its speed
+  until DRIVE is pressed once (on a moving train this first press only
+  confirms the knob, it does not stop the train)
+- Speed knob, DRIVE and SET COLOUR buttons, light colour and sound knobs, horn
 - Sync mode: two coupled trains drive together; the LIGHT knob sets the speed
-  of the following train
+  of the following train. While stopped, both lights blink yellow
 - Movement supervision: a blocked train stops by itself
+- Green tile: a train driving over a green tile stops and honks once; press
+  DRIVE to drive off it again
 - Supports the original DUPLO train hub and the newer Hub No. 16 (2023+ trains)
 
 ## Documentation
@@ -33,6 +51,7 @@ with knobs for speed, light colour and sound.
 | `duplo/Huelle.FCStd`    | Housing (FreeCAD), `Huelle-Body.stl` for printing |
 | `duplo/Deckel.FCStd`    | Lid / control panel (FreeCAD), `Deckel-Body.stl`  |
 | `duplo/docs/`           | User guide, soldering guide, photos               |
+| `duplo/docs/make_guide.py` | Generates the user guide `ControlGuide.png` (`python3 duplo/docs/make_guide.py`) |
 
 ## Build and flash
 
@@ -70,7 +89,7 @@ At 115200 baud the firmware logs button presses, connection state, hub/port
 info and speed commands. Diagnostic command:
 
 ```
-run<1|2> <speed -100..100> <seconds 1..10>     e.g.  run2 50 2
+run<1..4> <speed -100..100> <seconds 1..10>    e.g.  run2 50 2
 ```
 
 drives the given (connected, not synced) train for the given time and prints

@@ -42,9 +42,40 @@
 // direction changes are always sent immediately)
 #define SPEED_CMD_MIN_INTERVAL_MS 100UL
 
-// When the shared controls switch to the other train, that train keeps its old
-// speed until the motor poti is moved by more than this (ADC counts, 0..4095)
-#define POT_PICKUP_THRESHOLD      120
+// Number of trains (hub slots). More than 3 needs CONFIG_BT_NIMBLE_MAX_CONNECTIONS
+// raised in platformio.ini (NimBLE default is 3 connections).
+#define NUM_TRAINS                4
+// Selection list: trains 0..NUM_TRAINS-1, then the sync pair
+#define SEL_SYNC                  NUM_TRAINS
+#define NUM_SEL                   (NUM_TRAINS + 1)
+// the two trains of the sync entry (coupled back to back)
+#define SYNC_TRAIN_A              0
+#define SYNC_TRAIN_B              1
+
+// Hold HORN this long to shut down the hub of the selected train
+#define HORN_SHUTDOWN_HOLD_MS     3000UL
+
+// FORWARD button: short press = drive forward, held this long = drive backward
+#define DRIVE_BACKWARD_HOLD_MS    2000UL
+// Speed knob below this (%) for SPEED_KNOB_STOP_DELAY_MS stops the train and
+// clears its direction (the train keeps the knob speed during the delay)
+#define SPEED_KNOB_STOP_PERCENT   20
+#define SPEED_KNOB_STOP_DELAY_MS  2000UL
+
+// Sync mode without a direction: both hub LEDs blink yellow
+#define SYNC_IDLE_BLINK_MS        1000UL
+
+// Identification: the hub LED of a newly selected train blinks
+// IDENT_BLINK_COUNT times (off/on) with its current color
+#define IDENT_BLINK_COUNT         3
+#define IDENT_BLINK_MS            250UL
+
+// Selection LEDs: T4 alternation / SYNC blink period, connecting flicker,
+// short flash of an empty slot
+#define SEL_LED_PATTERN_MS        500UL
+#define SEL_LED_CONNECTING_MS     100UL
+#define SEL_LED_EMPTY_PERIOD_MS   1500UL
+#define SEL_LED_EMPTY_ON_MS       200UL
 
 // Poti filtering: median of POT_SAMPLES reads (removes spikes), then an
 // exponential moving average with weight 1/POT_EMA_DIV (removes noise)
@@ -54,54 +85,50 @@
 // color index only changes if the poti is this far (ADC counts) past the boundary
 #define COLOR_POT_HYSTERESIS      60
 
-// Color tile sounds: at most one every COLOR_SOUND_MIN_INTERVAL_MS, never the
-// same sound twice in a row, and at most one pending play (no queue)
-#define COLOR_SOUND_MIN_INTERVAL_MS 5000UL
+// Stop tile: the train stops and honks once when the color sensor reports
+// STOP_TILE_COLOR and no other color for STOP_TILE_DEBOUNCE_MS (the sensor
+// only reports changes, so the debounce is time based; short glitches are ignored)
+#define STOP_TILE_COLOR           GREEN
+#define STOP_TILE_DEBOUNCE_MS     60UL
 
 // Diagnostics (serial command "run"): speedometer sampling interval
 #define RUN_WAIT_STEP_MS          20UL
 
-// Per-train pin definitions
+// Pin definitions
 struct TRAIN_PINS {
   int potMotorPin;
   int potColorPin;
   int potSoundPin;
-  int enablePin1;
-  int enablePin2;
+  int selPrevPin;
+  int selNextPin;
   int driveFwdPin;
-  int driveBckwdPin;
+  int setColorPin;
   int hornPin;
-  int lightOutTrain1;
-  int lightOutTrain2;
+  int lightOut1;
+  int lightOut2;
   int lightOutGlobal;
 };
 
-// Define pins for both trains (as soldered on the board)
+// Pins (as soldered on the board)
 //   pots:    motor 4, color 2, sound 15   -> ADC2 pins (OK with Bluetooth, NOT usable with WiFi)
-//   enable:  train1 23, train2 22
-//   drive:   fwd 17, bckwd 16
+//   select:  previous 23 (ENABLE 1), next 22 (ENABLE 2)
+//   drive:   17 (short = forward, long = backward), set color 16
 //   horn:    21
-//   LEDs:    train1 19, train2 18, global 5
+//   LEDs:    selection LED1 19, LED2 18, global 5
 // NOTE: GPIO 2, 5 and 15 are strapping pins (only relevant for flashing / boot log).
 const TRAIN_PINS trainPins = {4, 2, 15, 23, 22, 17, 16, 21, 19, 18, 5};
 
-// Per-train IO grouping so trains can be accessed by index (0..1)
+// Inputs/outputs of the control box (one set, shared by all trains)
 struct TRAIN_IO {
-  // Shared analog/button pins (one set shared by both logical trains)
   int potMotorPin;
   int potColorPin;
   int potSoundPin;
-  int driveFwdPin;
-  int driveBckwdPin;
-  int hornPin;
-  // Per-train enable pins + per-train LED outputs
-  int enablePin[2];
-  int lightOut[2];
+  int lightOut[2];          // selection display
   int lightOutGlobal;
-  // Buttons: enables are per-train, other controls are shared
-  Bounce2::Button enableBtn[2];
+  Bounce2::Button selPrevBtn;
+  Bounce2::Button selNextBtn;
   Bounce2::Button driveFwdBtn;
-  Bounce2::Button driveBckwdBtn;
+  Bounce2::Button setColorBtn;
   Bounce2::Button hornBtn;
 };
 TRAIN_IO s_ioTrains;
@@ -119,16 +146,22 @@ typedef struct
 {
   TRAIN_STATE eState;
   Lpf2Hub sHub;
-  uint8_t u8StateEnablePin;
+  bool bConnectRequest;          // FORWARD pressed on the empty slot
   uint8_t u8StateDriveFwdPin;
   uint8_t u8StateDriveBackwdPin;
   uint8_t u8StateHornPin;
+  bool bSetColorRequest;         // SET COLOR pressed: apply the color poti
   bool bShutdownRequest;
   int u16StateDrivePot;          // commanded signed speed value (-100..100)
-  uint8_t u8StateColorIdx;       // last color index sent to the hub
-  uint16_t u16CurrentMotorPot;
-  uint16_t u16CurrentColorPot;
-  uint16_t u16CurrentSoundPot;
+  uint8_t u8StateColorIdx;       // color index chosen with the color poti
+  uint8_t u8LedColor;            // color currently shown by the hub LED
+  // after selecting the train the speed poti is ignored (speed held at
+  // i16HeldBase) until a direction button is pressed once
+  bool bSpeedLocked;
+  int i16HeldBase;
+  // identification blink of the hub LED: remaining off/on steps
+  uint8_t u8IdentSteps;
+  unsigned long u32IdentNextMs;
   unsigned long u32ConnectStartMs;
   // speed supervision (measured values are written from the NimBLE task)
   volatile int i16MeasuredSpeed;
@@ -147,16 +180,10 @@ typedef struct
   byte u8LedPort;                      // Hub No. 5 LED port
   NimBLERemoteCharacteristic *pChar;   // LWP characteristic, for confirmed writes
   unsigned long u32BleWriteErrors;
-  // filtered poti values (exponential moving average, scaled by POT_EMA_SCALE)
-  int32_t i32PotFilt[3];
-  bool bPotFiltValid;
-  // motor poti "pickup" after switching trains: hold the old speed until the
-  // poti is moved away from the position it had at the switch
-  bool bMotorPotHeld;
-  uint16_t u16MotorPotHeldAt;
-  volatile int16_t i16PendingSound;    // sound requested by the color sensor, -1 = none
-  volatile int16_t i16LastTileSound;   // last sound played for a color tile, -1 = none
-  volatile unsigned long u32LastTileSoundMs;
+  // color sensor (written from the NimBLE task): last color and since when
+  volatile int16_t i16LastColor;       // -1 = none yet
+  volatile unsigned long u32ColorSinceMs;
+  bool bStopTileHandled;               // current stop tile already handled
 } TRAIN_DEFINE;
 
 // Hub No. 16 specifics (from https://github.com/micschr0/duplo-train-10427-ble2mqtt)
@@ -166,42 +193,41 @@ typedef struct
 #define NEWHUB_SUBCMD_LED         0x04
 #define NEWHUB_SUBCMD_HORN        0x07
 
-static TRAIN_DEFINE s_tTrains[2];
+static TRAIN_DEFINE s_tTrains[NUM_TRAINS];
 
-// Blink states
-typedef enum {
-  BLINK_OFF = 0,
-  BLINK_ON,
-  BLINK_SLOW,
-  BLINK_FAST
-} BLINK_STATE;
-
-// Global blink state/timers: two per-train LEDs, plus one global LED
-static uint8_t g_u8BlinkStateTrain[2];
-static unsigned long g_u32BlinkTimerTrain[2];
-static uint8_t g_u8BlinkStateGlobal = BLINK_OFF;
-static unsigned long g_u32BlinkTimerGlobal = 0;
-
-// Pin switch state machine: which logical train owns the shared controls
-typedef enum {
-  PIN_IDLE = 0,
-  PIN_TRAIN1,
-  PIN_TRAIN2,
-  PIN_SYNC
-} PIN_SWITCH_STATE;
-
-static PIN_SWITCH_STATE g_ePinSwitchState = PIN_IDLE;
-
-// Set when one enable button is pressed while the other one is held
-static bool g_bSyncRequest = false;
+// Selected entry: train 0..NUM_TRAINS-1 or SEL_SYNC
+static int g_iSel = 0;
 // Last direction used for the LED colors in sync mode (1 fwd, -1 bwd, 0 none)
 static int8_t g_i8SyncDirection = 0;
-// train that currently owns the shared controls (-1 = none)
-static int g_iActiveTrain = -1;
+// Yellow standstill blink in sync mode
+static unsigned long g_u32SyncBlinkMs = 0;
+static bool g_bSyncBlinkOn = false;
+
+// Filtered poti values (one physical set of potis)
+static uint16_t g_u16MotorPot = 0;
+static uint16_t g_u16ColorPot = 0;
+static uint16_t g_u16SoundPot = 0;
+
+// Train whose direction buttons / potis are used (train A in sync mode)
+static int Ctrl_Train()
+{
+  return (g_iSel == SEL_SYNC) ? SYNC_TRAIN_A : g_iSel;
+}
+
+static bool Is_Connected(int t)
+{
+  return s_tTrains[t].eState == TRAIN_STATE_CONNECTED || s_tTrains[t].eState == TRAIN_STATE_SYNC_MOVE;
+}
+
+static bool Sync_Active()
+{
+  return s_tTrains[SYNC_TRAIN_A].eState == TRAIN_STATE_SYNC_MOVE
+      && s_tTrains[SYNC_TRAIN_B].eState == TRAIN_STATE_SYNC_MOVE;
+}
 
 static int Find_TrainIndex(Lpf2Hub *hub)
 {
-  for (int i = 0; i < 2; ++i)
+  for (int i = 0; i < NUM_TRAINS; ++i)
   {
     if (&s_tTrains[i].sHub == hub)
     {
@@ -218,12 +244,17 @@ static void Reset_TrainControls(int t)
   s_tTrains[t].u8StateDriveFwdPin = 0u;
   s_tTrains[t].u8StateDriveBackwdPin = 0u;
   s_tTrains[t].u8StateHornPin = 0u;
+  s_tTrains[t].bSetColorRequest = false;
   s_tTrains[t].bShutdownRequest = false;
   s_tTrains[t].u16StateDrivePot = 0;
   s_tTrains[t].u8StateColorIdx = COLOR_IDX_INVALID;
+  s_tTrains[t].u8LedColor = COLOR_IDX_INVALID;
+  s_tTrains[t].bSpeedLocked = false;
+  s_tTrains[t].i16HeldBase = 0;
+  s_tTrains[t].u8IdentSteps = 0;
   s_tTrains[t].bMeasuredSpeedValid = false;
-  s_tTrains[t].i16PendingSound = -1;
-  s_tTrains[t].i16LastTileSound = -1;
+  s_tTrains[t].i16LastColor = -1;
+  s_tTrains[t].bStopTileHandled = false;
 }
 
 // Send one LWP message to the hub (common header is added here).
@@ -241,19 +272,19 @@ static bool Hub_Send(int t, const byte *payload, size_t len)
   {
     if (tr.pChar == nullptr || !tr.sHub.isConnected())
     {
-      Serial.print("Train "); Serial.print(t); Serial.println(" BLE write skipped: not connected");
+      Serial.print("Train "); Serial.print(t + 1); Serial.println(" BLE write skipped: not connected");
       return false;
     }
     if (tr.pChar->writeValue(msg, len + 2, true))
     {
       if (attempt > 1)
       {
-        Serial.print("Train "); Serial.print(t);
+        Serial.print("Train "); Serial.print(t + 1);
         Serial.print(" BLE write ok after attempt "); Serial.println(attempt);
       }
       return true;
     }
-    Serial.print("Train "); Serial.print(t);
+    Serial.print("Train "); Serial.print(t + 1);
     Serial.print(" BLE write FAILED (attempt "); Serial.print(attempt);
     Serial.print("), msg type 0x"); Serial.print(payload[0], HEX);
     Serial.print(" port 0x"); Serial.println(payload[1], HEX);
@@ -290,7 +321,8 @@ static void NewHub_MultiCommand(int t, byte subCmd, byte value)
   Hub_Send(t, cmd, sizeof(cmd));
 }
 
-static void Hub_SetLedColor(int t, Color color)
+// Send a LED color without remembering it (used by the identification blink)
+static void Hub_SendLedColor(int t, Color color)
 {
   if (s_tTrains[t].bNewHub)
   {
@@ -305,6 +337,36 @@ static void Hub_SetLedColor(int t, Color color)
     byte setColor[6] = {0x81, port, 0x11, 0x51, 0x00, (byte)color};
     Hub_Send(t, setColor, sizeof(setColor));
   }
+}
+
+static void Hub_SetLedColor(int t, Color color)
+{
+  Hub_SendLedColor(t, color);
+  s_tTrains[t].u8LedColor = (uint8_t)color;
+}
+
+// Start the identification blink of the hub LED
+static void Ident_Start(int t)
+{
+  s_tTrains[t].u8IdentSteps = 2 * IDENT_BLINK_COUNT;
+  s_tTrains[t].u32IdentNextMs = millis();
+}
+
+// Identification blink: alternately off and the current color (white if the
+// LED is off or unknown), ends with the current color again
+static void Ident_Process(int t)
+{
+  TRAIN_DEFINE &tr = s_tTrains[t];
+  if (tr.u8IdentSteps == 0 || (long)(millis() - tr.u32IdentNextMs) < 0) return;
+  tr.u8IdentSteps--;
+  tr.u32IdentNextMs = millis() + IDENT_BLINK_MS;
+  bool known = tr.u8LedColor != COLOR_IDX_INVALID;
+  if (tr.u8IdentSteps % 2 == 1)
+    Hub_SendLedColor(t, (Color)BLACK);
+  else if (tr.u8IdentSteps > 0)
+    Hub_SendLedColor(t, (known && tr.u8LedColor != BLACK) ? (Color)tr.u8LedColor : (Color)WHITE);
+  else if (known)
+    Hub_SendLedColor(t, (Color)tr.u8LedColor);
 }
 
 static void Hub_PlaySound(int t, DuploTrainBaseSound sound)
@@ -343,15 +405,18 @@ static uint16_t Read_PotMedian(int pin)
   return v[POT_SAMPLES / 2];
 }
 
-// Median + exponential moving average, per train and poti (0 motor, 1 color, 2 sound)
-static uint16_t Read_PotFiltered(int t, int idx, int pin)
+// Median + exponential moving average, per poti (0 motor, 1 color, 2 sound)
+static uint16_t Read_PotFiltered(int idx, int pin)
 {
+  static int32_t s_i32Filt[3];
+  static bool s_bValid[3] = {false, false, false};
   int32_t x = (int32_t)Read_PotMedian(pin) * POT_EMA_SCALE;
-  int32_t &f = s_tTrains[t].i32PotFilt[idx];
-  if (!s_tTrains[t].bPotFiltValid)
+  int32_t &f = s_i32Filt[idx];
+  if (!s_bValid[idx])
     f = x;
   else
     f += (x - f) / POT_EMA_DIV;
+  s_bValid[idx] = true;
   return (uint16_t)((f + POT_EMA_SCALE / 2) / POT_EMA_SCALE);
 }
 
@@ -412,7 +477,7 @@ static void Play_SoundForPot(int t, uint16_t snd)
 static volatile bool g_bTraceSensors = false;
 
 // Called from the NimBLE task: no BLE writes here (a confirmed write would wait
-// for the NimBLE task itself -> deadlock), the sound is played in loop()
+// for the NimBLE task itself -> deadlock), the stop tile is handled in loop()
 void colorSensorCallback(void *hub, byte portNumber, DeviceType deviceType, uint8_t *pData)
 {
   Lpf2Hub *myHub = (Lpf2Hub *)hub;
@@ -430,29 +495,11 @@ void colorSensorCallback(void *hub, byte portNumber, DeviceType deviceType, uint
     else
       Serial.println(color);
 
-    int16_t snd = -1;
-    if (color == (byte)RED)         snd = (int16_t)DuploTrainBaseSound::BRAKE;
-    else if (color == (byte)BLUE)   snd = (int16_t)DuploTrainBaseSound::WATER_REFILL;
-    else if (color == (byte)YELLOW) snd = (int16_t)DuploTrainBaseSound::HORN;
-    else if (color == (byte)WHITE)  snd = (int16_t)DuploTrainBaseSound::STEAM;
-    if (snd < 0) return;
-
     TRAIN_DEFINE &tr = s_tTrains[t];
-    if (tr.i16PendingSound >= 0)
+    if (color != tr.i16LastColor)
     {
-      Serial.println("  tile sound skipped: another one is still pending");
-    }
-    else if (snd == tr.i16LastTileSound)
-    {
-      Serial.println("  tile sound skipped: same as previous");
-    }
-    else if (tr.i16LastTileSound >= 0 && (millis() - tr.u32LastTileSoundMs) < COLOR_SOUND_MIN_INTERVAL_MS)
-    {
-      Serial.println("  tile sound skipped: less than 5 s since the last one");
-    }
-    else
-    {
-      tr.i16PendingSound = snd;
+      tr.u32ColorSinceMs = millis();
+      tr.i16LastColor = (int16_t)color;
     }
   }
 }
@@ -480,26 +527,39 @@ void speedometerSensorCallback(void *hub, byte portNumber, DeviceType deviceType
   }
 }
 
-// Play a sound requested by the color sensor callback
-static void Play_PendingSound(int t)
+// Stop tile: stop the train and play the horn once. Handled once per tile;
+// a train already standing still (e.g. started on the tile) is not stopped
+// again, so it can drive off the tile.
+// ctrlTrain is the train whose direction buttons control train t.
+static void Check_StopTile(int t, int ctrlTrain)
 {
-  int16_t snd = s_tTrains[t].i16PendingSound;
-  if (snd < 0) return;
-  s_tTrains[t].i16PendingSound = -1;
-  s_tTrains[t].i16LastTileSound = snd;
-  s_tTrains[t].u32LastTileSoundMs = millis();
-  Serial.print("Train "); Serial.print(t); Serial.print(" color tile -> PlaySound ");
-  Serial.println(snd);
-  Hub_PlaySound(t, (DuploTrainBaseSound)snd);
+  TRAIN_DEFINE &tr = s_tTrains[t];
+  unsigned long since = tr.u32ColorSinceMs;
+  if (tr.i16LastColor != (int16_t)STOP_TILE_COLOR)
+  {
+    tr.bStopTileHandled = false;
+    return;
+  }
+  if (tr.bStopTileHandled || (millis() - since) < STOP_TILE_DEBOUNCE_MS) return;
+  tr.bStopTileHandled = true;
+  if (tr.u16StateDrivePot == 0) return;
+
+  Serial.print("Train "); Serial.print(t + 1); Serial.println(" stop tile -> stop + horn");
+  Set_MotorSpeed(t, 0);
+  // clear the direction so the user has to press the drive button again
+  // (in sync mode this stops the other train as well)
+  s_tTrains[ctrlTrain].u8StateDriveFwdPin = 0u;
+  s_tTrains[ctrlTrain].u8StateDriveBackwdPin = 0u;
+  Hub_PlaySound(t, DuploTrainBaseSound::HORN);
 }
 
 // Speed (0..leaderSpeed) of the follower in sync mode: the leader's set speed
-// scaled by the color poti of train 0 (full poti = 100 %).
+// scaled by the color poti (full poti = 100 %).
 static int Get_FollowerSpeed(int leaderSpeed)
 {
   static unsigned long s_u32LastPrintMs = 0;
 
-  int percent = (s_tTrains[0].u16CurrentColorPot * 100 + 2047) / 4095;
+  int percent = (g_u16ColorPot * 100 + 2047) / 4095;
   int speed = leaderSpeed * percent / 100;
   if (speed < 5) speed = 0;                 // same dead zone as the poti
 
@@ -546,7 +606,7 @@ static void Check_SpeedSupervision(int t, int ctrlTrain)
   if ((long)(tr.u32LastMovingMs - since) > 0) since = tr.u32LastMovingMs;
   if ((now - since) >= SPEED_NO_MOVEMENT_TIME_MS)
   {
-    Serial.print("Train "); Serial.print(t);
+    Serial.print("Train "); Serial.print(t + 1);
     Serial.print(" Stop Motor - no movement for "); Serial.print(now - since);
     Serial.print(" ms: set "); Serial.print(setSpeed);
     Serial.print(" speedometer "); Serial.println(tr.i16MeasuredSpeed);
@@ -590,7 +650,7 @@ static NimBLERemoteCharacteristic *Get_HubCharacteristic(Lpf2Hub &hub)
 static void Print_HubInfo(int t)
 {
   Lpf2Hub &hub = s_tTrains[t].sHub;
-  Serial.print("Train "); Serial.print(t);
+  Serial.print("Train "); Serial.print(t + 1);
   Serial.print(" hub name '"); Serial.print(hub.getHubName().c_str());
   Serial.print("' address "); Serial.print(hub.getHubAddress().toString().c_str());
   Serial.print(" hub type "); Serial.print((int)hub.getHubType());
@@ -625,7 +685,7 @@ static bool Run_Wait(int t, unsigned long ms)
 // Diagnostics: drive train t at one speed for ms and print every sensor value
 static void Run_SpeedTest(int t, int speed, unsigned long ms)
 {
-  Serial.print("=== run train "); Serial.print(t); Serial.print(" speed "); Serial.print(speed);
+  Serial.print("=== run train "); Serial.print(t + 1); Serial.print(" speed "); Serial.print(speed);
   Serial.print(" for "); Serial.print(ms); Serial.println(" ms (any character aborts) ===");
   while (Serial.available()) Serial.read();
   g_bTraceSensors = true;
@@ -643,7 +703,7 @@ static void Run_SpeedTest(int t, int speed, unsigned long ms)
 }
 
 // Serial commands (115200 baud, send with newline):
-//   run<1|2> <speed> <s> - drive the train of enable button 1 / 2 and trace all sensors
+//   run<1..4> <speed> <s> - drive train 1..4 and trace all sensors
 static void Handle_SerialCommands()
 {
   static char buf[32];
@@ -662,109 +722,231 @@ static void Handle_SerialCommands()
 
     if (strncmp(buf, "run", 3) == 0)
     {
-      // run<1|2> <speed -100..100> <seconds 1..10>
-      int btn = 0, speed = 0, sec = 0;
-      if (sscanf(buf, "run%d %d %d", &btn, &speed, &sec) != 3 || btn < 1 || btn > 2
+      // run<1..4> <speed -100..100> <seconds 1..10>
+      int num = 0, speed = 0, sec = 0;
+      if (sscanf(buf, "run%d %d %d", &num, &speed, &sec) != 3 || num < 1 || num > NUM_TRAINS
           || speed < -100 || speed > 100 || sec < 1 || sec > 10)
       {
-        Serial.println("usage: run<1|2> <speed -100..100> <seconds 1..10>, e.g. run2 50 2");
+        Serial.println("usage: run<1..4> <speed -100..100> <seconds 1..10>, e.g. run2 50 2");
       }
-      else if (s_tTrains[btn - 1].eState != TRAIN_STATE_CONNECTED)
+      else if (s_tTrains[num - 1].eState != TRAIN_STATE_CONNECTED)
       {
         Serial.println("run: train not connected (or in sync mode)");
       }
       else
       {
-        Run_SpeedTest(btn - 1, speed, sec * 1000UL);
+        Run_SpeedTest(num - 1, speed, sec * 1000UL);
       }
     }
     else
     {
-      Serial.print("unknown command '"); Serial.print(buf); Serial.println("' (commands: run<1|2> <speed> <s>)");
+      Serial.print("unknown command '"); Serial.print(buf); Serial.println("' (commands: run<1..4> <speed> <s>)");
     }
   }
+}
+
+static void Setup_Button(Bounce2::Button &btn, int pin)
+{
+  // buttons are active HIGH -> internal pull-down resistors enabled
+  btn.attach(pin, INPUT_PULLDOWN);
+  btn.interval(BUTTON_DEBOUNCE_MS);
+  btn.setPressedState(HIGH);
 }
 
 void setup()
 {
   Serial.begin(115200);
-  // attach and configure buttons and pins (shared controls)
   pinMode(trainPins.potMotorPin, INPUT);
   pinMode(trainPins.potColorPin, INPUT);
   pinMode(trainPins.potSoundPin, INPUT);
-
-  // initialize shared s_ioTrains pins
   s_ioTrains.potMotorPin = trainPins.potMotorPin;
   s_ioTrains.potColorPin = trainPins.potColorPin;
   s_ioTrains.potSoundPin = trainPins.potSoundPin;
-  s_ioTrains.driveFwdPin = trainPins.driveFwdPin;
-  s_ioTrains.driveBckwdPin = trainPins.driveBckwdPin;
-  s_ioTrains.hornPin = trainPins.hornPin;
-  // enable pins are separate fields in trainPins
-  s_ioTrains.enablePin[0] = trainPins.enablePin1;
-  s_ioTrains.enablePin[1] = trainPins.enablePin2;
 
-  // per-train LED outputs and per-train init
-  for (int i = 0; i < 2; ++i)
+  s_ioTrains.lightOut[0] = trainPins.lightOut1;
+  s_ioTrains.lightOut[1] = trainPins.lightOut2;
+  s_ioTrains.lightOutGlobal = trainPins.lightOutGlobal;
+  for (int pin : {s_ioTrains.lightOut[0], s_ioTrains.lightOut[1], s_ioTrains.lightOutGlobal})
   {
-    s_ioTrains.lightOut[i] = (i == 0) ? trainPins.lightOutTrain1 : trainPins.lightOutTrain2;
-    pinMode(s_ioTrains.lightOut[i], OUTPUT);
-    digitalWrite(s_ioTrains.lightOut[i], LOW);
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, LOW);
+  }
 
-    // buttons are active HIGH -> internal pull-down resistors enabled (INPUT_PULLDOWN)
-    s_ioTrains.enableBtn[i].attach(s_ioTrains.enablePin[i], INPUT_PULLDOWN);
-    s_ioTrains.enableBtn[i].interval(BUTTON_DEBOUNCE_MS);
-    s_ioTrains.enableBtn[i].setPressedState(HIGH);
+  Setup_Button(s_ioTrains.selPrevBtn, trainPins.selPrevPin);
+  Setup_Button(s_ioTrains.selNextBtn, trainPins.selNextPin);
+  Setup_Button(s_ioTrains.driveFwdBtn, trainPins.driveFwdPin);
+  Setup_Button(s_ioTrains.setColorBtn, trainPins.setColorPin);
+  Setup_Button(s_ioTrains.hornBtn, trainPins.hornPin);
 
+  for (int i = 0; i < NUM_TRAINS; ++i)
+  {
     s_tTrains[i].eState = TRAIN_STATE_IDLE;
-    s_tTrains[i].u8StateEnablePin = 0u;
+    s_tTrains[i].bConnectRequest = false;
     s_tTrains[i].u8MotorPort = (byte)DuploTrainHubPort::MOTOR;
     s_tTrains[i].bNewHub = false;
     s_tTrains[i].u8MultiPort = NEWHUB_MULTI_PORT_DEFAULT;
     s_tTrains[i].u8LedPort = (byte)DuploTrainHubPort::LED;
     s_tTrains[i].pChar = nullptr;
     s_tTrains[i].u32BleWriteErrors = 0;
-    s_tTrains[i].bPotFiltValid = false;
-    s_tTrains[i].bMotorPotHeld = false;
-    s_tTrains[i].u16MotorPotHeldAt = 0;
-    s_tTrains[i].i16PendingSound = -1;
-    s_tTrains[i].i16LastTileSound = -1;
-    s_tTrains[i].u32LastTileSoundMs = 0;
+    s_tTrains[i].u32ColorSinceMs = 0;
     Reset_TrainControls(i);
-    g_u8BlinkStateTrain[i] = BLINK_OFF;
-    g_u32BlinkTimerTrain[i] = 0;
   }
-
-  // attach shared control buttons
-  s_ioTrains.driveFwdBtn.attach(s_ioTrains.driveFwdPin, INPUT_PULLDOWN);
-  s_ioTrains.driveFwdBtn.interval(BUTTON_DEBOUNCE_MS);
-  s_ioTrains.driveFwdBtn.setPressedState(HIGH);
-
-  s_ioTrains.driveBckwdBtn.attach(s_ioTrains.driveBckwdPin, INPUT_PULLDOWN);
-  s_ioTrains.driveBckwdBtn.interval(BUTTON_DEBOUNCE_MS);
-  s_ioTrains.driveBckwdBtn.setPressedState(HIGH);
-
-  s_ioTrains.hornBtn.attach(s_ioTrains.hornPin, INPUT_PULLDOWN);
-  s_ioTrains.hornBtn.interval(BUTTON_DEBOUNCE_MS);
-  s_ioTrains.hornBtn.setPressedState(HIGH);
-  // Global LED pin (all trains) setup
-  s_ioTrains.lightOutGlobal = trainPins.lightOutGlobal;
-  pinMode(s_ioTrains.lightOutGlobal, OUTPUT);
-  digitalWrite(s_ioTrains.lightOutGlobal, LOW);
 }
 
-// Log a button press; returns true if there is a train it applies to
-static bool Log_Button(const char *name, int activeTrain)
+// ---------------------------------------------------------------------------
+// Train selection
+// ---------------------------------------------------------------------------
+
+static void Print_Sel(int sel)
+{
+  if (sel == SEL_SYNC)
+  {
+    Serial.print("SYNC (train "); Serial.print(SYNC_TRAIN_A + 1);
+    Serial.print(" + "); Serial.print(SYNC_TRAIN_B + 1); Serial.print(")");
+  }
+  else
+  {
+    Serial.print("train "); Serial.print(sel + 1);
+  }
+}
+
+// Speed poti is ignored until a direction button is pressed once
+static void Lock_Speed(int t)
+{
+  s_tTrains[t].bSpeedLocked = true;
+  s_tTrains[t].i16HeldBase = abs(s_tTrains[t].u16StateDrivePot);
+}
+
+// Speed knob 0..100 %
+static int Knob_Percent()
+{
+  return (g_u16MotorPot * 100) / 4095;
+}
+
+// Speed 0..100 from the poti, or the held speed while locked
+static int Get_BaseSpeed(int t)
+{
+  if (s_tTrains[t].bSpeedLocked) return s_tTrains[t].i16HeldBase;
+  int base = Knob_Percent();
+  return (base < 5) ? 0 : base;
+}
+
+static bool Has_Direction(int t)
+{
+  return s_tTrains[t].u8StateDriveFwdPin == 1u || s_tTrains[t].u8StateDriveBackwdPin == 1u;
+}
+
+// Speed knob below SPEED_KNOB_STOP_PERCENT for SPEED_KNOB_STOP_DELAY_MS: stop
+// the train and clear its direction, so it does not start again when the knob
+// is turned up (not while the knob is locked after switching trains)
+static void Check_KnobStop(int t)
+{
+  static bool s_bLow = false;
+  static unsigned long s_u32LowSinceMs = 0;
+  TRAIN_DEFINE &tr = s_tTrains[t];
+  if (tr.bSpeedLocked || Knob_Percent() >= SPEED_KNOB_STOP_PERCENT)
+  {
+    s_bLow = false;
+    return;
+  }
+  if (!s_bLow)
+  {
+    s_bLow = true;
+    s_u32LowSinceMs = millis();
+  }
+  if (!Has_Direction(t) || (millis() - s_u32LowSinceMs) < SPEED_KNOB_STOP_DELAY_MS) return;
+  Serial.print("Train "); Serial.print(t + 1);
+  Serial.println(" speed knob below 20 % for 2 s -> stop");
+  tr.u8StateDriveFwdPin = 0u;
+  tr.u8StateDriveBackwdPin = 0u;
+}
+
+static void Enter_Sync()
+{
+  Serial.println("Enter SYNC mode");
+  s_tTrains[SYNC_TRAIN_A].eState = TRAIN_STATE_SYNC_MOVE;
+  s_tTrains[SYNC_TRAIN_B].eState = TRAIN_STATE_SYNC_MOVE;
+  g_i8SyncDirection = 0;
+  g_u32SyncBlinkMs = millis() - SYNC_IDLE_BLINK_MS;   // start blinking at once
+  g_bSyncBlinkOn = false;
+}
+
+// Both trains back to normal mode. Each keeps driving with its current speed;
+// the direction buttons state is taken over from it.
+static void Leave_Sync()
+{
+  Serial.println("Leave SYNC mode");
+  for (int t : {SYNC_TRAIN_A, SYNC_TRAIN_B})
+  {
+    TRAIN_DEFINE &tr = s_tTrains[t];
+    if (tr.eState != TRAIN_STATE_SYNC_MOVE) continue;
+    tr.eState = TRAIN_STATE_CONNECTED;
+    tr.u8StateDriveFwdPin = tr.u16StateDrivePot > 0 ? 1u : 0u;
+    tr.u8StateDriveBackwdPin = tr.u16StateDrivePot < 0 ? 1u : 0u;
+    // restore the color of the color poti (sync mode shows white/red)
+    if (tr.u8StateColorIdx != COLOR_IDX_INVALID && tr.sHub.isConnected())
+      Hub_SetLedColor(t, (Color)tr.u8StateColorIdx);
+  }
+}
+
+// One step backward (-1) or forward (+1) in the selection list.
+// The sync entry is skipped unless both of its trains are connected.
+static void Select_Step(int dir)
+{
+  int oldSel = g_iSel;
+  int sel = oldSel;
+  do
+  {
+    sel = (sel + dir + NUM_SEL) % NUM_SEL;
+  } while (sel == SEL_SYNC && !(Is_Connected(SYNC_TRAIN_A) && Is_Connected(SYNC_TRAIN_B)));
+
+  if (sel == oldSel) return;
+  if (oldSel == SEL_SYNC) Leave_Sync();
+  g_iSel = sel;
+  Serial.print("Selected "); Print_Sel(sel); Serial.println();
+
+  if (sel == SEL_SYNC)
+  {
+    Enter_Sync();
+    Lock_Speed(SYNC_TRAIN_A);
+    Ident_Start(SYNC_TRAIN_A);
+    Ident_Start(SYNC_TRAIN_B);
+  }
+  else if (Is_Connected(sel))
+  {
+    Lock_Speed(sel);
+    Ident_Start(sel);
+  }
+  if (s_tTrains[Ctrl_Train()].bSpeedLocked && s_tTrains[Ctrl_Train()].i16HeldBase > 0)
+    Serial.println("  speed knob locked: press the direction button once to take it over");
+}
+
+// A train of the sync pair is gone: stop the other one (it must not push or
+// pull a train that is no longer controlled) and select train A
+static void Check_SyncBroken()
+{
+  bool a = s_tTrains[SYNC_TRAIN_A].eState == TRAIN_STATE_SYNC_MOVE;
+  bool b = s_tTrains[SYNC_TRAIN_B].eState == TRAIN_STATE_SYNC_MOVE;
+  if (a == b) return;
+  int t = a ? SYNC_TRAIN_A : SYNC_TRAIN_B;
+  Serial.print("SYNC broken: stop train "); Serial.println(t + 1);
+  Set_MotorSpeed(t, 0);
+  s_tTrains[t].eState = TRAIN_STATE_CONNECTED;
+  s_tTrains[t].u8StateDriveFwdPin = 0u;
+  s_tTrains[t].u8StateDriveBackwdPin = 0u;
+  g_iSel = SYNC_TRAIN_A;
+}
+
+// ---------------------------------------------------------------------------
+// Inputs
+// ---------------------------------------------------------------------------
+
+// Log a button press; returns true if the controlled train is connected
+static bool Log_Button(const char *name, int t)
 {
   Serial.print("Button "); Serial.print(name);
-  if (activeTrain < 0)
-  {
-    Serial.println(" ignored: no train selected (press an enable button first)");
-    return false;
-  }
-  Serial.print(" -> train "); Serial.print(activeTrain);
-  TRAIN_STATE st = s_tTrains[activeTrain].eState;
-  if (st != TRAIN_STATE_CONNECTED && st != TRAIN_STATE_SYNC_MOVE)
+  Serial.print(" -> train "); Serial.print(t + 1);
+  if (!Is_Connected(t))
   {
     Serial.println(" ignored: train not connected");
     return false;
@@ -773,133 +955,208 @@ static bool Log_Button(const char *name, int activeTrain)
   return true;
 }
 
+// DRIVE button on a stopped train: set the direction (short press forward,
+// long press backward)
+static void Drive_Start(int t, bool fwd)
+{
+  TRAIN_DEFINE &tr = s_tTrains[t];
+  if (Knob_Percent() < SPEED_KNOB_STOP_PERCENT)
+  {
+    Serial.println("  -> ignored: speed knob below 20 %");
+    return;
+  }
+  tr.u8StateDriveFwdPin = fwd ? 1u : 0u;
+  tr.u8StateDriveBackwdPin = fwd ? 0u : 1u;
+  Serial.println(fwd ? "  -> forward" : "  -> backward");
+}
+
+// DRIVE button pressed down: the first press after selecting the train unlocks
+// the speed knob (a moving train keeps driving), otherwise a moving train
+// stops. Returns true if the press is used up by this.
+static bool Drive_PressDown(int t)
+{
+  TRAIN_DEFINE &tr = s_tTrains[t];
+  if (tr.bSpeedLocked)
+  {
+    tr.bSpeedLocked = false;
+    if (Has_Direction(t))
+    {
+      Serial.println("  -> speed knob confirmed");
+      return true;
+    }
+    return false;
+  }
+  if (Has_Direction(t))
+  {
+    Serial.println("  -> stop");
+    tr.u8StateDriveFwdPin = 0u;
+    tr.u8StateDriveBackwdPin = 0u;
+    return true;
+  }
+  return false;
+}
+
 void Update_Pins(void)
 {
-  // Update enable buttons (per-train)
-  for (int i = 0; i < 2; ++i)
+  if (s_ioTrains.selPrevBtn.update() && s_ioTrains.selPrevBtn.pressed())
   {
-    if (s_ioTrains.enableBtn[i].update())
-    {
-      if (s_ioTrains.enableBtn[i].isPressed())
-      {
-        s_tTrains[i].u8StateEnablePin = 1u;
-        // pressing one enable button while the other one is held -> sync request
-        if (s_ioTrains.enableBtn[1 - i].isPressed())
-        {
-          g_bSyncRequest = true;
-        }
-      }
-    }
+    Serial.println("Button PREV");
+    Select_Step(-1);
+  }
+  if (s_ioTrains.selNextBtn.update() && s_ioTrains.selNextBtn.pressed())
+  {
+    Serial.println("Button NEXT");
+    Select_Step(+1);
   }
 
-  bool en0 = s_ioTrains.enableBtn[0].isPressed();
-  bool en1 = s_ioTrains.enableBtn[1].isPressed();
-  if (en0 && en1)
-  {
-    g_ePinSwitchState = PIN_SYNC;
-  }
-  else if (en0)
-  {
-    g_ePinSwitchState = PIN_TRAIN1;
-    if (s_tTrains[0].eState == TRAIN_STATE_CONNECTED) g_u8BlinkStateTrain[0] = BLINK_SLOW;
-    s_tTrains[1].u8StateEnablePin = 0u;
-  }
-  else if (en1)
-  {
-    g_ePinSwitchState = PIN_TRAIN2;
-    if (s_tTrains[1].eState == TRAIN_STATE_CONNECTED) g_u8BlinkStateTrain[1] = BLINK_SLOW;
-    s_tTrains[0].u8StateEnablePin = 0u;
-  }
+  int t = Ctrl_Train();
 
-  int activeTrain = -1;
-  if (s_tTrains[0].eState == TRAIN_STATE_SYNC_MOVE && s_tTrains[1].eState == TRAIN_STATE_SYNC_MOVE)
-    activeTrain = 0;   // in sync mode train 0 always owns the shared controls
-  else if (g_ePinSwitchState == PIN_TRAIN1) activeTrain = 0;
-  else if (g_ePinSwitchState == PIN_TRAIN2) activeTrain = 1;
-  else if (g_ePinSwitchState == PIN_SYNC) activeTrain = 0;
-
-  // Shared drive/horn buttons - apply to active train only.
   // Every press is logged, so a missed reaction can be told apart:
-  // no "Button" line -> input/wiring, "ignored" -> no train selected/connected,
+  // no "Button" line -> input/wiring, "ignored" -> train not connected,
   // "BLE write FAILED" -> Bluetooth.
-  // Forward and backward are toggles that exclude each other
-  if (s_ioTrains.driveFwdBtn.update())
+  // DRIVE: pressing it stops a moving train (or only confirms the speed knob
+  // after switching trains). On a stopped train: released before
+  // DRIVE_BACKWARD_HOLD_MS = forward (or connect on an empty slot), held
+  // DRIVE_BACKWARD_HOLD_MS = backward (fires while held).
+  static bool s_bDriveDone = false;   // press already used up
+  bool driveChanged = s_ioTrains.driveFwdBtn.update();
+  if (driveChanged && s_ioTrains.driveFwdBtn.pressed())
   {
-    if (s_ioTrains.driveFwdBtn.isPressed() && Log_Button("FWD", activeTrain))
+    s_bDriveDone = false;
+    if (Is_Connected(t) && Log_Button("DRIVE", t)) s_bDriveDone = Drive_PressDown(t);
+  }
+  else if (driveChanged && s_ioTrains.driveFwdBtn.released() && !s_bDriveDone)
+  {
+    if (g_iSel != SEL_SYNC && s_tTrains[t].eState == TRAIN_STATE_IDLE)
     {
-      s_tTrains[activeTrain].u8StateDriveFwdPin = s_tTrains[activeTrain].u8StateDriveFwdPin == 0u ? 1u : 0u;
-      s_tTrains[activeTrain].u8StateDriveBackwdPin = 0u;
-      Serial.println(s_tTrains[activeTrain].u8StateDriveFwdPin ? "  -> forward ON" : "  -> forward OFF");
+      Serial.print("Button DRIVE -> train "); Serial.print(t + 1); Serial.println(": connect");
+      s_tTrains[t].bConnectRequest = true;
+    }
+    else if (Log_Button("DRIVE short", t))
+    {
+      Drive_Start(t, true);
+    }
+  }
+  if (s_ioTrains.driveFwdBtn.isPressed() && !s_bDriveDone
+      && s_ioTrains.driveFwdBtn.currentDuration() >= DRIVE_BACKWARD_HOLD_MS)
+  {
+    s_bDriveDone = true;
+    if (Log_Button("DRIVE long", t)) Drive_Start(t, false);
+  }
+
+  // SET COLOR: apply the color poti to the selected train (not in sync mode,
+  // there the color poti sets the follower speed)
+  if (s_ioTrains.setColorBtn.update() && s_ioTrains.setColorBtn.pressed())
+  {
+    if (g_iSel == SEL_SYNC)
+      Serial.println("Button SET COLOR ignored in sync mode");
+    else if (Log_Button("SET COLOR", t))
+      s_tTrains[t].bSetColorRequest = true;
+  }
+
+  // HORN: press plays the sound, holding it shuts down the hub (not in sync mode)
+  static bool s_bHornShutdownDone = false;
+  if (s_ioTrains.hornBtn.update() && s_ioTrains.hornBtn.pressed())
+  {
+    s_bHornShutdownDone = false;
+    if (Log_Button("HORN", t)) s_tTrains[t].u8StateHornPin = 1u;
+  }
+  if (s_ioTrains.hornBtn.isPressed() && !s_bHornShutdownDone
+      && s_ioTrains.hornBtn.currentDuration() >= HORN_SHUTDOWN_HOLD_MS)
+  {
+    s_bHornShutdownDone = true;
+    if (g_iSel != SEL_SYNC && s_tTrains[t].eState == TRAIN_STATE_CONNECTED)
+    {
+      Serial.print("HORN held -> shut down train "); Serial.println(t + 1);
+      s_tTrains[t].bShutdownRequest = true;
     }
   }
 
-  if (s_ioTrains.driveBckwdBtn.update())
+  g_u16MotorPot = Read_PotFiltered(0, s_ioTrains.potMotorPin);
+  g_u16ColorPot = Read_PotFiltered(1, s_ioTrains.potColorPin);
+  g_u16SoundPot = Read_PotFiltered(2, s_ioTrains.potSoundPin);
+
+  if (Is_Connected(t)) Check_KnobStop(t);
+}
+
+// ---------------------------------------------------------------------------
+// LEDs
+// ---------------------------------------------------------------------------
+
+// Selection display with the two LEDs:
+//   train 1 = LED1, train 2 = LED2, train 3 = both, train 4 = alternating,
+//   SYNC = both blinking together.
+// Connected: pattern steady, connecting: fast flicker, empty slot: short flash.
+static void Update_Leds()
+{
+  unsigned long now = millis();
+  bool phase = ((now / SEL_LED_PATTERN_MS) % 2) == 0;
+  bool l1, l2;
+  switch (g_iSel)
   {
-    if (s_ioTrains.driveBckwdBtn.isPressed() && Log_Button("BCKWD", activeTrain))
-    {
-      s_tTrains[activeTrain].u8StateDriveBackwdPin = s_tTrains[activeTrain].u8StateDriveBackwdPin == 0u ? 1u : 0u;
-      s_tTrains[activeTrain].u8StateDriveFwdPin = 0u;
-      Serial.println(s_tTrains[activeTrain].u8StateDriveBackwdPin ? "  -> backward ON" : "  -> backward OFF");
-    }
+    case 0:  l1 = true;   l2 = false;  break;
+    case 1:  l1 = false;  l2 = true;   break;
+    case 2:  l1 = true;   l2 = true;   break;
+    case 3:  l1 = phase;  l2 = !phase; break;
+    default: l1 = phase;  l2 = phase;  break;   // SYNC
   }
 
-  if (s_ioTrains.hornBtn.update())
+  bool gate = true;
+  if (g_iSel != SEL_SYNC)
   {
-    if (s_ioTrains.hornBtn.isPressed() && Log_Button("HORN", activeTrain))
-    {
-      // horn while holding only this train's enable button -> shut down hub
-      if (s_tTrains[activeTrain].eState == TRAIN_STATE_CONNECTED
-          && s_ioTrains.enableBtn[activeTrain].isPressed()
-          && !s_ioTrains.enableBtn[1 - activeTrain].isPressed())
-      {
-        s_tTrains[activeTrain].bShutdownRequest = true;
-      }
-      else
-      {
-        s_tTrains[activeTrain].u8StateHornPin = 1u;
-      }
-    }
+    TRAIN_STATE st = s_tTrains[g_iSel].eState;
+    if (st == TRAIN_STATE_IDLE)
+      gate = (now % SEL_LED_EMPTY_PERIOD_MS) < SEL_LED_EMPTY_ON_MS;
+    else if (st == TRAIN_STATE_INIT || st == TRAIN_STATE_CONNECT)
+      gate = ((now / SEL_LED_CONNECTING_MS) % 2) == 0;
   }
+  digitalWrite(s_ioTrains.lightOut[0], (l1 && gate) ? HIGH : LOW);
+  digitalWrite(s_ioTrains.lightOut[1], (l2 && gate) ? HIGH : LOW);
 
-  g_iActiveTrain = activeTrain;
+  // main LED: on when ready, slow blink in sync mode
+  bool g = !Sync_Active() || ((now / 1000UL) % 2) == 0;
+  digitalWrite(s_ioTrains.lightOutGlobal, g ? HIGH : LOW);
+}
 
-  // switched to another train: it keeps its old speed until the poti is moved
-  static int s_lastActiveTrain = -1;
-  if (activeTrain != s_lastActiveTrain)
-  {
-    if (activeTrain >= 0 && s_tTrains[activeTrain].bPotFiltValid)
-    {
-      s_tTrains[activeTrain].bMotorPotHeld = true;
-      s_tTrains[activeTrain].u16MotorPotHeldAt = Read_PotMedian(s_ioTrains.potMotorPin);
-      Serial.print("Train "); Serial.print(activeTrain);
-      Serial.println(" selected: keeps its speed until the motor poti is moved");
-    }
-    s_lastActiveTrain = activeTrain;
-  }
+// ---------------------------------------------------------------------------
+// Train state machine
+// ---------------------------------------------------------------------------
 
-  if (activeTrain >= 0)
-  {
-    TRAIN_DEFINE &tr = s_tTrains[activeTrain];
-    if (tr.bMotorPotHeld)
-    {
-      uint16_t m = Read_PotMedian(s_ioTrains.potMotorPin);
-      if (abs((int)m - (int)tr.u16MotorPotHeldAt) > POT_PICKUP_THRESHOLD)
-      {
-        // poti moved: take over its position (restart the filter there)
-        tr.bMotorPotHeld = false;
-        tr.i32PotFilt[0] = (int32_t)m * POT_EMA_SCALE;
-        tr.u16CurrentMotorPot = m;
-        Serial.print("Train "); Serial.print(activeTrain); Serial.println(" motor poti taken over");
-      }
-    }
-    else
-    {
-      tr.u16CurrentMotorPot = Read_PotFiltered(activeTrain, 0, s_ioTrains.potMotorPin);
-    }
-    s_tTrains[activeTrain].u16CurrentColorPot = Read_PotFiltered(activeTrain, 1, s_ioTrains.potColorPin);
-    s_tTrains[activeTrain].u16CurrentSoundPot = Read_PotFiltered(activeTrain, 2, s_ioTrains.potSoundPin);
-    s_tTrains[activeTrain].bPotFiltValid = true;
-  }
+static void Connect_Hub(int t)
+{
+  Serial.print("Train "); Serial.print(t + 1); Serial.println(" connected to Duplo Hub");
+  // give the hub time to report its attached devices (port attach messages)
+  delay(500);
+  Print_HubInfo(t);
+  Lpf2Hub &hub = s_tTrains[t].sHub;
+  s_tTrains[t].u8MotorPort = Resolve_Port(hub, DeviceType::DUPLO_TRAIN_BASE_MOTOR, DuploTrainHubPort::MOTOR, "motor");
+  byte multiPort = hub.getPortForDeviceType(NEWHUB_DEVICE_TYPE_MULTI);
+  s_tTrains[t].bNewHub = (multiPort != 255);
+  if (s_tTrains[t].bNewHub) s_tTrains[t].u8MultiPort = multiPort;
+  Serial.println(s_tTrains[t].bNewHub ? "  -> Hub No. 16 (new protocol for LED/sound)" : "  -> Hub No. 5");
+  if (!s_tTrains[t].bNewHub)
+    s_tTrains[t].u8LedPort = Resolve_Port(hub, DeviceType::HUB_LED, DuploTrainHubPort::LED, "LED");
+  s_tTrains[t].pChar = Get_HubCharacteristic(hub);
+  if (s_tTrains[t].pChar == nullptr)
+    Serial.println("  WARNING: LWP characteristic not found, commands cannot be sent");
+  byte speedoPort = Resolve_Port(hub, DeviceType::DUPLO_TRAIN_BASE_SPEEDOMETER, DuploTrainHubPort::SPEEDOMETER, "speedometer");
+  byte colorPort = Resolve_Port(hub, DeviceType::DUPLO_TRAIN_BASE_COLOR_SENSOR, DuploTrainHubPort::COLOR, "color sensor");
+  // connect speed sensor and activate it for updates
+  hub.activatePortDevice(speedoPort, speedometerSensorCallback);
+  delay(200);
+  // connect color sensor and activate it for updates
+  hub.activatePortDevice(colorPort, colorSensorCallback);
+  Reset_TrainControls(t);
+  s_tTrains[t].bConnectRequest = false;
+  s_tTrains[t].eState = TRAIN_STATE_CONNECTED;
+  if (t == g_iSel) Ident_Start(t);   // show which hub got this slot
+}
+
+static bool Any_Connecting()
+{
+  for (int i = 0; i < NUM_TRAINS; ++i)
+    if (s_tTrains[i].eState == TRAIN_STATE_CONNECT) return true;
+  return false;
 }
 
 // main loop
@@ -907,329 +1164,200 @@ void loop()
 {
   Handle_SerialCommands();
   Update_Pins();
+  Check_SyncBroken();
 
-  // If both trains are connected and one enable button was pressed while the other
-  // one is held, transition both trains into a synchronized move state.
-  if (g_bSyncRequest
-      && s_tTrains[0].eState == TRAIN_STATE_CONNECTED && s_tTrains[1].eState == TRAIN_STATE_CONNECTED)
+  for (int t = 0; t < NUM_TRAINS; ++t)
   {
-    Serial.println("Enter SYNC mode");
-    s_tTrains[0].u8StateEnablePin = 0u;
-    s_tTrains[1].u8StateEnablePin = 0u;
-    s_tTrains[0].eState = TRAIN_STATE_SYNC_MOVE;
-    s_tTrains[1].eState = TRAIN_STATE_SYNC_MOVE;
-    g_i8SyncDirection = 0;
-  }
-  g_bSyncRequest = false;
-
-  for (int t = 0; t < 2; ++t)
-  {
-    switch (s_tTrains[t].eState)
+    TRAIN_DEFINE &tr = s_tTrains[t];
+    switch (tr.eState)
     {
       case TRAIN_STATE_IDLE:
       {
         Reset_TrainControls(t);
-        s_tTrains[t].pChar = nullptr;   // BLE connection is gone / not yet there
-        if (s_tTrains[t].u8StateEnablePin)
+        tr.pChar = nullptr;   // BLE connection is gone / not yet there
+        if (tr.bConnectRequest)
         {
-          s_tTrains[t].u8StateEnablePin = 0u;
-          s_tTrains[t].eState = TRAIN_STATE_INIT;
+          tr.bConnectRequest = false;
+          tr.eState = TRAIN_STATE_INIT;
         }
-        // ensure LED is off while idle
-        g_u8BlinkStateTrain[t] = BLINK_OFF;
-        g_u8BlinkStateGlobal = BLINK_ON;
         break;
       }
       case TRAIN_STATE_INIT:
       {
-        // Legoino uses one global BLE scan: wait until the other train finished connecting
-        if (s_tTrains[1 - t].eState != TRAIN_STATE_CONNECT)
+        // Legoino uses one global BLE scan: wait until no other train is connecting
+        if (!Any_Connecting())
         {
-          Serial.print("Train "); Serial.print(t); Serial.println(" scanning for hub");
-          s_tTrains[t].sHub.init();
-          s_tTrains[t].u32ConnectStartMs = millis();
-          s_tTrains[t].eState = TRAIN_STATE_CONNECT;
+          Serial.print("Train "); Serial.print(t + 1); Serial.println(" scanning for hub");
+          tr.sHub.init();
+          tr.u32ConnectStartMs = millis();
+          tr.eState = TRAIN_STATE_CONNECT;
         }
-        // while connecting blink the status LED fast
-        g_u8BlinkStateTrain[t] = BLINK_FAST;
-        g_u8BlinkStateGlobal = BLINK_ON;
         break;
       }
       case TRAIN_STATE_CONNECT:
       {
-        if (s_tTrains[t].sHub.isConnecting())
+        if (tr.sHub.isConnecting())
         {
-          s_tTrains[t].sHub.connectHub();
-          if (s_tTrains[t].sHub.isConnected())
-          {
-            Serial.print("Train "); Serial.print(t); Serial.println(" connected to Duplo Hub");
-            // give the hub time to report its attached devices (port attach messages)
-            delay(500);
-            Print_HubInfo(t);
-            Lpf2Hub &hub = s_tTrains[t].sHub;
-            s_tTrains[t].u8MotorPort = Resolve_Port(hub, DeviceType::DUPLO_TRAIN_BASE_MOTOR, DuploTrainHubPort::MOTOR, "motor");
-            byte multiPort = hub.getPortForDeviceType(NEWHUB_DEVICE_TYPE_MULTI);
-            s_tTrains[t].bNewHub = (multiPort != 255);
-            if (s_tTrains[t].bNewHub) s_tTrains[t].u8MultiPort = multiPort;
-            Serial.println(s_tTrains[t].bNewHub ? "  -> Hub No. 16 (new protocol for LED/sound)" : "  -> Hub No. 5");
-            if (!s_tTrains[t].bNewHub)
-              s_tTrains[t].u8LedPort = Resolve_Port(hub, DeviceType::HUB_LED, DuploTrainHubPort::LED, "LED");
-            s_tTrains[t].pChar = Get_HubCharacteristic(hub);
-            if (s_tTrains[t].pChar == nullptr)
-              Serial.println("  WARNING: LWP characteristic not found, commands cannot be sent");
-            byte speedoPort = Resolve_Port(hub, DeviceType::DUPLO_TRAIN_BASE_SPEEDOMETER, DuploTrainHubPort::SPEEDOMETER, "speedometer");
-            byte colorPort = Resolve_Port(hub, DeviceType::DUPLO_TRAIN_BASE_COLOR_SENSOR, DuploTrainHubPort::COLOR, "color sensor");
-            // connect speed sensor and activate it for updates
-            hub.activatePortDevice(speedoPort, speedometerSensorCallback);
-            delay(200);
-            // connect color sensor and activate it for updates
-            hub.activatePortDevice(colorPort, colorSensorCallback);
-            Reset_TrainControls(t);
-            s_tTrains[t].u8StateEnablePin = 0u;
-            s_tTrains[t].eState = TRAIN_STATE_CONNECTED;
-          }
+          tr.sHub.connectHub();
+          if (tr.sHub.isConnected()) Connect_Hub(t);
         }
 
-        if (s_tTrains[t].eState == TRAIN_STATE_CONNECT
-            && (millis() - s_tTrains[t].u32ConnectStartMs) >= CONNECT_TIMEOUT_MS)
+        if (tr.eState == TRAIN_STATE_CONNECT
+            && (millis() - tr.u32ConnectStartMs) >= CONNECT_TIMEOUT_MS)
         {
-          Serial.print("Train "); Serial.print(t); Serial.println(" no hub found - back to IDLE");
+          Serial.print("Train "); Serial.print(t + 1); Serial.println(" no hub found - back to IDLE");
           NimBLEDevice::getScan()->stop();
-          s_tTrains[t].eState = TRAIN_STATE_IDLE;
+          tr.eState = TRAIN_STATE_IDLE;
         }
-        g_u8BlinkStateGlobal = BLINK_ON;
         break;
       }
       case TRAIN_STATE_CONNECTED:
       {
-        if (s_tTrains[t].sHub.isConnected())
+        if (!tr.sHub.isConnected())
         {
-          if (s_tTrains[t].bShutdownRequest)
-          {
-            Serial.print("Train "); Serial.print(t); Serial.println(" shut down hub");
-            s_tTrains[t].u8StateEnablePin = 0u;
-            s_tTrains[t].sHub.shutDownHub();
-            s_tTrains[t].eState = TRAIN_STATE_IDLE;
-            Reset_TrainControls(t);
-            break;
-          }
-          s_tTrains[t].u8StateEnablePin = 0u;
+          Serial.print("Train "); Serial.print(t + 1); Serial.println(" disconnected");
+          tr.eState = TRAIN_STATE_IDLE;
+          Reset_TrainControls(t);
+          break;
+        }
+        if (tr.bShutdownRequest)
+        {
+          Serial.print("Train "); Serial.print(t + 1); Serial.println(" shut down hub");
+          tr.sHub.shutDownHub();
+          tr.eState = TRAIN_STATE_IDLE;
+          Reset_TrainControls(t);
+          break;
+        }
 
-          if (s_tTrains[t].u8StateHornPin == 1u)
+        // only the selected train follows the controls, the others keep driving
+        if (t == g_iSel)
+        {
+          if (tr.u8StateHornPin == 1u)
           {
-            Serial.print("Train "); Serial.print(t); Serial.print(" ");
-            Play_SoundForPot(t, s_tTrains[t].u16CurrentSoundPot);
-            s_tTrains[t].u8StateHornPin = 0u;
+            Serial.print("Train "); Serial.print(t + 1); Serial.print(" ");
+            Play_SoundForPot(t, g_u16SoundPot);
+            tr.u8StateHornPin = 0u;
           }
 
-          // compare the color index, not the raw (noisy) ADC value
-          uint8_t u8ColorIdx = Color_IdxFromPot(s_tTrains[t].u16CurrentColorPot, s_tTrains[t].u8StateColorIdx);
-          if (u8ColorIdx != s_tTrains[t].u8StateColorIdx)
+          if (tr.bSetColorRequest)
           {
-            Serial.print("Train "); Serial.print(t); Serial.print(" Set Color to: ");
+            tr.bSetColorRequest = false;
+            uint8_t u8ColorIdx = Color_IdxFromPot(g_u16ColorPot, tr.u8StateColorIdx);
+            Serial.print("Train "); Serial.print(t + 1); Serial.print(" Set Color to: ");
             Serial.println(u8ColorIdx);
             Hub_SetLedColor(t, (Color)u8ColorIdx);
-            s_tTrains[t].u8StateColorIdx = u8ColorIdx;
+            tr.u8StateColorIdx = u8ColorIdx;
           }
 
-          int baseSpeed = (s_tTrains[t].u16CurrentMotorPot * 100) / 4095; // 0..100
-          if (baseSpeed < 5) baseSpeed = 0;
-
+          int baseSpeed = Get_BaseSpeed(t);
           int speed = 0;
-          if (s_tTrains[t].u8StateDriveFwdPin == 1u)
+          if (tr.u8StateDriveFwdPin == 1u)
             speed = baseSpeed;
-          else if (s_tTrains[t].u8StateDriveBackwdPin == 1u)
+          else if (tr.u8StateDriveBackwdPin == 1u)
             speed = -baseSpeed;
 
           if (Speed_Changed(t, speed))
           {
-            Serial.print("Train "); Serial.print(t); Serial.print(" Set Speed to: ");
+            Serial.print("Train "); Serial.print(t + 1); Serial.print(" Set Speed to: ");
             Serial.println(speed);
             Set_MotorSpeed(t, speed);
           }
+        }
 
-          Check_SpeedSupervision(t, t);
-          Play_PendingSound(t);
-        }
-        else
-        {
-          Serial.print("Train "); Serial.print(t); Serial.println(" disconnected");
-          s_tTrains[t].eState = TRAIN_STATE_IDLE;
-          Reset_TrainControls(t);
-          break;
-        }
-        if (t == 0)
-        {
-          if (g_ePinSwitchState != PIN_TRAIN1) g_u8BlinkStateTrain[t] = BLINK_ON;
-        }
-        else
-        {
-          if (g_ePinSwitchState != PIN_TRAIN2) g_u8BlinkStateTrain[t] = BLINK_ON;
-        }
-        g_u8BlinkStateGlobal = BLINK_ON;
+        Ident_Process(t);
+        Check_SpeedSupervision(t, t);
+        Check_StopTile(t, t);
         break;
       }
       case TRAIN_STATE_SYNC_MOVE:
       {
-        // if train 0 requested exit from sync mode, return both trains to CONNECTED
-        if (s_tTrains[0].u8StateEnablePin == 1u)
+        if (!tr.sHub.isConnected())
         {
-          Serial.println("Leave SYNC mode");
-          s_tTrains[0].u8StateEnablePin = 0u;
-          s_tTrains[1].u8StateEnablePin = 0u;
-          for (int i = 0; i < 2; ++i)
-          {
-            if (s_tTrains[i].eState == TRAIN_STATE_SYNC_MOVE)
-            {
-              s_tTrains[i].eState = TRAIN_STATE_CONNECTED;
-              // re-apply the color of the color poti
-              s_tTrains[i].u8StateColorIdx = COLOR_IDX_INVALID;
-            }
-          }
-          break;
-        }
-
-        if (s_tTrains[t].sHub.isConnected())
-        {
-          if (t == 0)
-          {
-            // forward horn input from train 0: play mapped sound on both trains
-            if (s_tTrains[0].u8StateHornPin == 1u)
-            {
-              Serial.print("SYNC train 0 ");
-              Play_SoundForPot(0, s_tTrains[0].u16CurrentSoundPot);
-              if (s_tTrains[1].sHub.isConnected())
-              {
-                Serial.print("SYNC train 1 ");
-                Play_SoundForPot(1, s_tTrains[0].u16CurrentSoundPot);
-              }
-              s_tTrains[0].u8StateHornPin = 0u;
-            }
-
-            // set LED colors during sync-move based on train 0 direction (only on change)
-            int8_t dir = 0;
-            if (s_tTrains[0].u8StateDriveFwdPin == 1u) dir = 1;
-            else if (s_tTrains[0].u8StateDriveBackwdPin == 1u) dir = -1;
-            if (dir != 0 && dir != g_i8SyncDirection && s_tTrains[1].sHub.isConnected())
-            {
-              if (dir > 0)
-              {
-                Serial.println("SYNC SetColor: train0 WHITE, train1 RED");
-                Hub_SetLedColor(0, (Color)WHITE);
-                Hub_SetLedColor(1, (Color)RED);
-              }
-              else
-              {
-                Serial.println("SYNC SetColor: train0 RED, train1 WHITE");
-                Hub_SetLedColor(0, (Color)RED);
-                Hub_SetLedColor(1, (Color)WHITE);
-              }
-            }
-            g_i8SyncDirection = dir;
-          }
-
-          // use only train 0's pot and direction to determine the speed
-          int speed0 = (s_tTrains[0].u16CurrentMotorPot * 100) / 4095;
-          if (speed0 < 5) speed0 = 0;
-          if (s_tTrains[0].u8StateDriveFwdPin == 1u) { /* forward */ }
-          else if (s_tTrains[0].u8StateDriveBackwdPin == 1u) speed0 = -speed0;
-          else speed0 = 0;
-
-          // Trains are coupled back to back: train 1 drives inverted.
-          // The forward running train (positive speed) leads with the poti speed,
-          // the backward running train follows with the color poti percentage of
-          // the leader's speed so it never pushes the leader off the rails.
-          int potSpeed = (t == 0) ? speed0 : -speed0;
-          int leader = -1;
-          if (speed0 > 0) leader = 0;
-          else if (speed0 < 0) leader = 1;
-
-          int speed;
-          if (leader < 0 || t == leader)
-          {
-            speed = potSpeed;
-          }
-          else
-          {
-            speed = -Get_FollowerSpeed(abs(speed0));
-          }
-
-          if (Speed_Changed(t, speed))
-          {
-            Serial.print("SYNC Train "); Serial.print(t);
-            Serial.print((t == leader) ? " (leader)" : " (follower)");
-            Serial.print(" Set Speed: "); Serial.println(speed);
-            Set_MotorSpeed(t, speed);
-          }
-
-          // both trains supervised like in normal mode; a stop of either one
-          // clears train 0's direction, which stops the other one as well
-          Check_SpeedSupervision(t, 0);
-          Play_PendingSound(t);
-        }
-        else
-        {
-          Serial.print("SYNC Train "); Serial.print(t); Serial.println(" disconnected");
-          s_tTrains[t].eState = TRAIN_STATE_IDLE;
+          Serial.print("SYNC Train "); Serial.print(t + 1); Serial.println(" disconnected");
+          tr.eState = TRAIN_STATE_IDLE;
           Reset_TrainControls(t);
           break;
         }
-        g_u8BlinkStateGlobal = BLINK_SLOW;
-        g_u8BlinkStateTrain[t] = BLINK_SLOW;
+        const int a = SYNC_TRAIN_A;
+        const int b = SYNC_TRAIN_B;
+
+        if (t == a)
+        {
+          // horn: play the mapped sound on both trains
+          if (s_tTrains[a].u8StateHornPin == 1u)
+          {
+            Serial.print("SYNC train A ");
+            Play_SoundForPot(a, g_u16SoundPot);
+            if (s_tTrains[b].sHub.isConnected())
+            {
+              Serial.print("SYNC train B ");
+              Play_SoundForPot(b, g_u16SoundPot);
+            }
+            s_tTrains[a].u8StateHornPin = 0u;
+          }
+
+          // LED colors based on the direction (only on change)
+          int8_t dir = 0;
+          if (s_tTrains[a].u8StateDriveFwdPin == 1u) dir = 1;
+          else if (s_tTrains[a].u8StateDriveBackwdPin == 1u) dir = -1;
+          if (dir != 0 && dir != g_i8SyncDirection && s_tTrains[b].sHub.isConnected())
+          {
+            Serial.println(dir > 0 ? "SYNC SetColor: A WHITE, B RED" : "SYNC SetColor: A RED, B WHITE");
+            Hub_SetLedColor(a, dir > 0 ? (Color)WHITE : (Color)RED);
+            Hub_SetLedColor(b, dir > 0 ? (Color)RED : (Color)WHITE);
+          }
+          g_i8SyncDirection = dir;
+
+          // no direction: both LEDs blink yellow (not during the identification blink)
+          if (dir == 0 && s_tTrains[a].u8IdentSteps == 0 && s_tTrains[b].u8IdentSteps == 0
+              && (millis() - g_u32SyncBlinkMs) >= SYNC_IDLE_BLINK_MS)
+          {
+            g_u32SyncBlinkMs = millis();
+            g_bSyncBlinkOn = !g_bSyncBlinkOn;
+            Color c = g_bSyncBlinkOn ? (Color)YELLOW : (Color)BLACK;
+            Hub_SendLedColor(a, c);
+            if (s_tTrains[b].sHub.isConnected()) Hub_SendLedColor(b, c);
+          }
+        }
+
+        // only train A's direction and the speed poti determine the speed
+        int speed0 = Get_BaseSpeed(a);
+        if (s_tTrains[a].u8StateDriveFwdPin == 1u) { /* forward */ }
+        else if (s_tTrains[a].u8StateDriveBackwdPin == 1u) speed0 = -speed0;
+        else speed0 = 0;
+
+        // Trains are coupled back to back: train B drives inverted.
+        // The forward running train (positive speed) leads with the poti speed,
+        // the backward running train follows with the color poti percentage of
+        // the leader's speed so it never pushes the leader off the rails.
+        int potSpeed = (t == a) ? speed0 : -speed0;
+        int leader = -1;
+        if (speed0 > 0) leader = a;
+        else if (speed0 < 0) leader = b;
+
+        int speed;
+        if (leader < 0 || t == leader)
+          speed = potSpeed;
+        else
+          speed = -Get_FollowerSpeed(abs(speed0));
+
+        if (Speed_Changed(t, speed))
+        {
+          Serial.print("SYNC Train "); Serial.print(t + 1);
+          Serial.print((t == leader) ? " (leader)" : " (follower)");
+          Serial.print(" Set Speed: "); Serial.println(speed);
+          Set_MotorSpeed(t, speed);
+        }
+
+        Ident_Process(t);
+        // both trains supervised like in normal mode; a stop of either one
+        // clears train A's direction, which stops the other one as well
+        Check_SpeedSupervision(t, a);
+        Check_StopTile(t, a);
         break;
       }
     }
-    // Per-train blink handling
-    unsigned long now = millis();
-    unsigned long interval = 0;
-    if (g_u8BlinkStateTrain[t] == BLINK_SLOW)
-      interval = 1000UL;
-    else if (g_u8BlinkStateTrain[t] == BLINK_FAST)
-      interval = 500UL;
+  }
 
-    if (interval > 0)
-    {
-      if ((now - g_u32BlinkTimerTrain[t]) >= interval)
-      {
-        int pin = s_ioTrains.lightOut[t];
-        int val = digitalRead(pin);
-        digitalWrite(pin, val == HIGH ? LOW : HIGH);
-        g_u32BlinkTimerTrain[t] = now;
-      }
-    }
-    else if (g_u8BlinkStateTrain[t] == BLINK_OFF)
-    {
-      digitalWrite(s_ioTrains.lightOut[t], LOW);
-    }
-    else if (g_u8BlinkStateTrain[t] == BLINK_ON)
-    {
-      digitalWrite(s_ioTrains.lightOut[t], HIGH);
-    }
-  }
-  // Global LED blink handling
-  unsigned long gInterval = 0;
-  if (g_u8BlinkStateGlobal == BLINK_SLOW)
-    gInterval = 1000UL;
-  else if (g_u8BlinkStateGlobal == BLINK_FAST)
-    gInterval = 500UL;
-
-  if (gInterval > 0)
-  {
-    unsigned long now = millis();
-    if ((now - g_u32BlinkTimerGlobal) >= gInterval)
-    {
-      int gpin = s_ioTrains.lightOutGlobal;
-      int gval = digitalRead(gpin);
-      digitalWrite(gpin, gval == HIGH ? LOW : HIGH);
-      g_u32BlinkTimerGlobal = now;
-    }
-  }
-  else if (g_u8BlinkStateGlobal == BLINK_OFF)
-  {
-    digitalWrite(s_ioTrains.lightOutGlobal, LOW);
-  }
-  else if (g_u8BlinkStateGlobal == BLINK_ON)
-  {
-    digitalWrite(s_ioTrains.lightOutGlobal, HIGH);
-  }
+  Update_Leds();
 } // End of loop

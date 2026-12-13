@@ -94,3 +94,26 @@ run<1..4> <speed -100..100> <seconds 1..10>    e.g.  run2 50 2
 
 drives the given (connected, not synced) train for the given time and prints
 the speedometer values. Any character aborts.
+
+## License
+
+© 2026 Timo Klein
+
+| Part | License |
+|---|---|
+| Enclosure (STL, FCStd), images, documentation | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) – see [`LICENSE`](LICENSE) |
+| Firmware (`src/`, `platformio.ini`) | [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) – see [`src/LICENSE`](src/LICENSE) |
+
+You may build, modify and share the project, **but not use it commercially**.
+This includes selling printed parts, kits or finished control boxes. When
+sharing, credit the author, for example:
+
+> DuploControl by Timo Klein, CC BY-NC 4.0, with a link to this project
+
+Modified versions must state that they were changed. For commercial use,
+please contact the author.
+
+**Contact:** [info@etechnik-klein.de](mailto:info@etechnik-klein.de)
+
+LEGO® and DUPLO® are trademarks of the LEGO Group, which does not sponsor,
+authorize or endorse this project.
